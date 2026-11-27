@@ -130,6 +130,8 @@ impl Mpv {
             (c"vo", c"libmpv"),
             (c"idle", c"yes"),
             (c"keep-open", c"yes"),
+            // Give the TS demuxer preroll to find a keyframe before an exact seek.
+            (c"hr-seek-demuxer-offset", c"1"),
             (c"pause", c"yes"),
             (c"osd-level", c"0"),
             (c"flatten-editions", c"yes"),

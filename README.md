@@ -13,7 +13,7 @@ cargo run --release -- "/path/to/recording.ts"
 
 Open or drop a transport-stream file. The **Services** view links PAT and PMT sections to their component PIDs. **Packets & PIDs** shows offsets, header flags, continuity errors and raw bytes. **PSI / SI** shows assembled sections, exact start and end packets, file offsets, versions, repetition counts and CRC failures. **Programme guide** and **Networks** provide the DVB listings and advertised delivery parameters. Use **Inspect PES** on a component PID to see packet boundaries, payload bytes and PTS/DTS, including the declared shortfall for truncated units. The timing view also plots PCR and estimated PID bitrate.
 
-In **Services → Elementary streams**, click the play control beside a video component to watch that PID in the detail pane. The player uses the first audio track it finds for that service. Playback requires a system installation of libmpv 0.42 or newer. The library is loaded when you start playback.
+In **Services → Elementary streams**, click the play control beside a video component to watch that PID in the detail pane. The seek bar shows the full recording duration. Green intervals mark timestamp coverage for the selected video PID. Click or drag within those intervals to seek. Replay starts at the first recorded interval. The player uses the first audio track it finds for that service. Playback requires a system installation of libmpv 0.42 or newer. The library is loaded when you start playback.
 
 The headless entry point takes a file and an optional PID in decimal or hexadecimal.
 

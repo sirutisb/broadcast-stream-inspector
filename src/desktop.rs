@@ -203,7 +203,7 @@ impl Inspector {
         self.select_packet(capture.pids.get(&pid).map_or(0, |p| p.packets[0]));
     }
 
-    fn services(&mut self, ui: &mut Ui, capture: &Capture) {
+    fn services(&mut self, ui: &mut Ui, capture: &Arc<Capture>) {
         let services = &capture.signalling.services;
         if services.is_empty() {
             ui.label("No service tables were found in this capture.");
@@ -373,7 +373,7 @@ impl Inspector {
                                             self.player = None;
                                             self.player = Some(Player::start(
                                                 ui.ctx(),
-                                                capture.path.clone(),
+                                                Arc::clone(capture),
                                                 service,
                                                 component,
                                                 unavailable,

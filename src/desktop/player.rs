@@ -1,27 +1,48 @@
+mod coverage;
 mod mpv;
 
 use std::{
     ffi::{CStr, CString},
-    path::PathBuf,
     sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
 
+use coverage::{Ranges, recorded_ranges};
+use dvbviewer::Capture;
 use dvbviewer::model::{Component, Service, ServiceKey};
 use eframe::egui::{self, Color32, ColorImage, TextureHandle, Ui};
 
-use super::design::{ALERT, INK, LINE, PAPER, SURFACE, mono, semibold};
+use super::design::{ALERT, INK, LINE, PAPER, SURFACE, TEAL, mono, semibold};
 use mpv::{Mpv, PlaybackEvent};
 
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 struct Timeline {
     position: f64,
     duration: Option<f64>,
     seekable: bool,
+    ranges: Option<Ranges>,
     paused: bool,
     ended: bool,
     has_audio: bool,
+}
+
+impl Timeline {
+    fn replay_start(&self) -> Option<f64> {
+        let start = *self.ranges.as_deref()?.first()?.start();
+        self.can_seek(start).then_some(start)
+    }
+
+    fn can_seek(&self, time: f64) -> bool {
+        self.seekable
+            && self.duration.is_some_and(|d| (0.0..=d).contains(&time))
+            && self
+                .ranges
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(|r| r.contains(&time))
+    }
 }
 
 #[derive(Default)]
@@ -29,6 +50,7 @@ struct Snapshot {
     frame: Option<ColorImage>,
     timeline: Timeline,
     error: Option<String>,
+    seek_error: Option<String>,
 }
 
 enum Control {
@@ -53,7 +75,7 @@ pub(super) struct Player {
 impl Player {
     pub(super) fn start(
         ctx: &egui::Context,
-        path: PathBuf,
+        capture: Arc<Capture>,
         service: &Service,
         component: &Component,
         unavailable: Option<&str>,
@@ -69,7 +91,7 @@ impl Player {
             let snapshot = Arc::clone(&snapshot);
             let ctx = ctx.clone();
             thread::spawn(move || {
-                if let Err(error) = play(path, pid, service_pids, receive, &snapshot, || {
+                if let Err(error) = play(capture, pid, service_pids, receive, &snapshot, || {
                     ctx.request_repaint()
                 }) {
                     snapshot.lock().unwrap().error = Some(error);
@@ -92,12 +114,13 @@ impl Player {
 
     /// Returns whether Close was pressed.
     pub(super) fn show(&mut self, ui: &mut Ui) -> bool {
-        let (frame, timeline, error) = {
+        let (frame, timeline, error, seek_error) = {
             let mut snapshot = self.snapshot.lock().unwrap();
             (
                 snapshot.frame.take(),
-                snapshot.timeline,
+                snapshot.timeline.clone(),
                 snapshot.error.clone(),
+                snapshot.seek_error.clone(),
             )
         };
         if let Some(frame) = frame {
@@ -173,7 +196,10 @@ impl Player {
                         "Pause"
                     };
                     if ui
-                        .add_enabled(ready, egui::Button::new(play_label))
+                        .add_enabled(
+                            ready && (!timeline.ended || timeline.replay_start().is_some()),
+                            egui::Button::new(play_label),
+                        )
                         .clicked()
                     {
                         let control = if timeline.ended {
@@ -201,27 +227,83 @@ impl Player {
                         }
                     });
                 });
-                let duration = timeline.duration.unwrap_or(0.0);
-                let mut position = self.scrub.unwrap_or(timeline.position);
-                ui.spacing_mut().slider_width = (ui.available_width() - 36.0).max(0.0);
-                let seek = ui.add_enabled(
-                    ready && timeline.seekable && duration > 0.0,
-                    egui::Slider::new(&mut position, 0.0..=duration)
-                        .show_value(false)
-                        .trailing_fill(true)
-                        .text("Seek"),
-                );
-                if seek.dragged() {
-                    self.scrub = Some(position);
-                } else if seek.drag_stopped() || seek.changed() {
-                    self.scrub = None;
-                    let _ = self.controls.send(Control::Seek(position));
+                self.seek_bar(ui, &timeline, ready);
+                let legend = match timeline.ranges.as_deref() {
+                    None => "Checking recorded timestamps…",
+                    Some([]) => "No seekable video timestamps found",
+                    Some(_) if !timeline.seekable => "Seeking unavailable",
+                    Some(_) => "Green marks seekable video",
+                };
+                if let Some(message) = seek_error {
+                    ui.colored_label(ALERT, message);
+                } else {
+                    ui.weak(legend);
                 }
             });
         if std::mem::take(&mut self.reveal) {
             ui.scroll_to_rect(header.response.rect.union(controls.response.rect), None);
         }
         close
+    }
+    fn seek_bar(&mut self, ui: &mut Ui, timeline: &Timeline, ready: bool) {
+        let duration = timeline.duration.unwrap_or_default();
+        let (rect, response) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), 22.0),
+            egui::Sense::click_and_drag(),
+        );
+        let rail = egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width(), 6.0));
+        ui.painter().rect_filled(rail, 2.0, LINE);
+        if duration > 0.0 && rect.width() > 0.0 {
+            let x =
+                |time: f64| rect.left() + rect.width() * (time / duration).clamp(0.0, 1.0) as f32;
+            if timeline.seekable {
+                for range in timeline.ranges.as_deref().unwrap_or_default() {
+                    let mut segment = rail;
+                    segment.min.x = x(*range.start());
+                    segment.max.x = x(*range.end());
+                    ui.painter().rect_filled(segment, 2.0, TEAL);
+                }
+            }
+            let seconds_at =
+                |pos: egui::Pos2| f64::from((pos.x - rect.left()) / rect.width()) * duration;
+            if let Some(time) = response.hover_pos().map(seconds_at) {
+                if ready && timeline.can_seek(time) {
+                    response
+                        .clone()
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(format!("Seek to {}", format_time(time)));
+                } else {
+                    response.clone().on_hover_text("Seeking unavailable here");
+                }
+            }
+            let target = response
+                .interact_pointer_pos()
+                .map(seconds_at)
+                .filter(|&t| ready && timeline.can_seek(t));
+            if response.dragged() {
+                self.scrub = target;
+            } else if response.clicked() || response.drag_stopped() {
+                self.scrub = None;
+                if let Some(target) = target {
+                    let _ = self.controls.send(Control::Seek(target));
+                }
+            }
+            if ready && response.has_focus() {
+                let step = ui.input(|input| {
+                    i32::from(input.key_pressed(egui::Key::ArrowRight))
+                        - i32::from(input.key_pressed(egui::Key::ArrowLeft))
+                });
+                let time = timeline.position + f64::from(step);
+                if step != 0 && timeline.can_seek(time) {
+                    let _ = self.controls.send(Control::Seek(time));
+                }
+            }
+            ui.painter().circle_filled(
+                egui::pos2(x(self.scrub.unwrap_or(timeline.position)), rect.center().y),
+                5.0,
+                INK,
+            );
+        }
     }
 }
 
@@ -260,28 +342,54 @@ fn track_ids(engine: &Mpv, video_pid: u16, service_pids: &[u16]) -> (Option<i64>
 }
 
 fn play(
-    path: PathBuf,
+    capture: Arc<Capture>,
     pid: u16,
     service_pids: Vec<u16>,
     controls: mpsc::Receiver<Control>,
     snapshot: &Mutex<Snapshot>,
     repaint: impl Fn(),
 ) -> Result<(), String> {
-    let mut engine = Mpv::open(&path)?;
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut engine = Mpv::open(&capture.path)?;
+    let mut deadline = Instant::now() + Duration::from_secs(10);
     let mut have_frame = false;
     let mut has_audio = false;
     let mut timeline = Timeline::default();
+    let (range_sender, range_receiver) = mpsc::channel::<Ranges>();
+    let lifetime = Arc::new(());
+    let mut ranges: Option<Ranges> = None;
+    let mut recorded_end: Option<f64> = None;
     loop {
+        if let Ok(result) = range_receiver.try_recv() {
+            recorded_end = result.iter().map(|range| *range.end()).reduce(f64::max);
+            ranges = Some(result);
+            if !have_frame
+                && let Some(first) = ranges.as_deref().and_then(|r| r.first())
+                && engine.property(c"seekable").as_deref() == Some("yes")
+                && *first.start() > number(&engine, c"time-pos").unwrap_or_default()
+            {
+                let _ = engine.seek(*first.start());
+                deadline = Instant::now() + Duration::from_secs(10);
+            }
+        }
         match controls.recv_timeout(Duration::from_millis(12)) {
             Ok(Control::Pause(paused)) => {
                 engine.set(c"pause", if paused { "yes" } else { "no" })?
             }
-            Ok(Control::Seek(seconds)) => engine.seek(seconds)?,
             Ok(Control::Volume(volume)) => engine.set(c"volume", &volume.to_string())?,
-            Ok(Control::Replay) => {
-                engine.seek(0.0)?;
-                engine.set(c"pause", "no")?;
+            Ok(control @ (Control::Seek(_) | Control::Replay)) => {
+                let target = match control {
+                    Control::Seek(time) => timeline.can_seek(time).then_some(time),
+                    _ => timeline.replay_start(),
+                };
+                if let Some(target) = target {
+                    let error = engine.seek(target).err();
+                    if error.is_none() && matches!(control, Control::Replay) {
+                        engine.set(c"pause", "no")?;
+                    }
+                    snapshot.lock().unwrap().seek_error =
+                        error.map(|e| format!("Could not seek to {} ({e})", format_time(target)));
+                    repaint();
+                }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -289,6 +397,20 @@ fn play(
         while let Some(event) = engine.poll_event()? {
             match event {
                 PlaybackEvent::Loaded => {
+                    let capture = Arc::clone(&capture);
+                    let sender = range_sender.clone();
+                    let alive = Arc::downgrade(&lifetime);
+                    let origin =
+                        number::<f64>(&engine, c"demuxer-start-time").filter(|t| t.is_finite());
+                    thread::spawn(move || {
+                        let ranges = origin
+                            .and_then(|origin| {
+                                recorded_ranges(&capture, pid, origin, || alive.strong_count() == 0)
+                                    .ok()
+                            })
+                            .unwrap_or_default();
+                        let _ = sender.send(ranges);
+                    });
                     let (video, audio) = track_ids(&engine, pid, &service_pids);
                     let video = video
                         .ok_or_else(|| format!("Video PID {pid} was not found by the decoder."))?;
@@ -315,7 +437,12 @@ fn play(
 
         let next = Timeline {
             position: number(&engine, c"time-pos").unwrap_or_default(),
-            duration: number(&engine, c"duration"),
+            duration: number::<f64>(&engine, c"duration")
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .into_iter()
+                .chain(recorded_end)
+                .reduce(f64::max),
+            ranges: ranges.clone(),
             seekable: engine.property(c"seekable").as_deref() == Some("yes"),
             paused: engine.property(c"pause").as_deref() == Some("yes"),
             ended: engine.property(c"eof-reached").as_deref() == Some("yes"),
@@ -326,7 +453,7 @@ fn play(
             if frame.is_some() {
                 snapshot.frame = frame;
             }
-            snapshot.timeline = next;
+            snapshot.timeline = next.clone();
             timeline = next;
             drop(snapshot);
             repaint();
@@ -336,7 +463,7 @@ fn play(
 
 #[cfg(test)]
 mod tests {
-    use std::process::Command;
+    use std::{path::PathBuf, process::Command};
 
     use super::*;
 
@@ -360,11 +487,15 @@ mod tests {
                 "-f",
                 "lavfi",
                 "-i",
-                "color=red:size=160x90:rate=25",
+                "color=red:size=160x90:rate=25:duration=8",
                 "-f",
                 "lavfi",
                 "-i",
-                "color=blue:size=160x90:rate=25",
+                "color=blue:size=160x90:rate=25:duration=8",
+                "-filter:v:1",
+                "select=between(t\\,1\\,2)+between(t\\,5\\,6)",
+                "-fps_mode:v:1",
+                "passthrough",
                 "-map",
                 "0:v",
                 "-map",
@@ -391,7 +522,7 @@ mod tests {
             thread::scope(|scope| {
                 let runner = scope.spawn(|| {
                     if let Err(error) = play(
-                        fixture.clone(),
+                        Arc::new(Capture::open(&fixture, |_, _| {}).unwrap()),
                         pid,
                         vec![257, 258],
                         receive,
@@ -403,11 +534,15 @@ mod tests {
                 });
                 let deadline = Instant::now() + Duration::from_secs(12);
                 let mut picture = None;
+                let mut indexed = None;
                 let mut error = None;
                 while Instant::now() < deadline {
                     {
                         let mut snapshot = snapshot.lock().unwrap();
                         error = snapshot.error.take();
+                        if snapshot.timeline.ranges.is_some() {
+                            indexed = Some(snapshot.timeline.clone());
+                        }
                         if let Some(frame) = snapshot.frame.take() {
                             let pixel = frame.pixels
                                 [frame.width() * (frame.height() / 2) + frame.width() / 2];
@@ -416,14 +551,47 @@ mod tests {
                             }
                         }
                     }
-                    if error.is_some() || picture.is_some() {
+                    if error.is_some() || (picture.is_some() && indexed.is_some()) {
                         break;
                     }
                     thread::sleep(Duration::from_millis(20));
                 }
+                let mut seek_position = None;
+                if !red && picture.is_some() && indexed.is_some() {
+                    send.send(Control::Pause(true)).unwrap();
+                    send.send(Control::Seek(5.5)).unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while Instant::now() < deadline {
+                        let position = snapshot.lock().unwrap().timeline.position;
+                        if (position - 5.5).abs() < 0.15 {
+                            send.send(Control::Seek(3.0)).unwrap();
+                            thread::sleep(Duration::from_millis(200));
+                            seek_position = Some(snapshot.lock().unwrap().timeline.position);
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                }
                 drop(send);
                 runner.join().unwrap();
                 assert!(error.is_none(), "PID {pid}: {error:?}");
+                if !red {
+                    assert!(
+                        seek_position.is_some_and(|p| (p - 5.5).abs() < 0.15),
+                        "expected paused video at 5.5 seconds, got {seek_position:?}"
+                    );
+                }
+                let timeline = indexed.expect("missing timestamp index");
+                assert!(timeline.duration.unwrap() > 7.0);
+                for seconds in [0.5, 1.5, 3.0, 5.5, 7.0] {
+                    let expected = red || seconds == 1.5 || seconds == 5.5;
+                    assert_eq!(
+                        timeline.can_seek(seconds),
+                        expected,
+                        "PID {pid} at {seconds}s: {:?}",
+                        timeline.ranges
+                    );
+                }
                 let pixel = picture.expect("no decoded picture");
                 assert_eq!(pixel.r() > pixel.b(), red, "PID {pid}: {pixel:?}");
             });
