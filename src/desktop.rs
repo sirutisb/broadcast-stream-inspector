@@ -16,8 +16,8 @@ use std::{
     thread,
 };
 
+use broadcast_stream_inspector::{Capture, PesInfo, model::ServiceKey};
 use dvb_si::tables::pmt::StreamType;
-use dvbviewer::{Capture, PesInfo, model::ServiceKey};
 use eframe::egui::{self, Color32, RichText, ScrollArea, Ui};
 use egui_plot::{Line, Plot, Points};
 use player::Player;
@@ -100,7 +100,7 @@ pub fn run(path: Option<PathBuf>) -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "DVB Transport Inspector",
+        "Broadcast Stream Inspector",
         options,
         Box::new(move |cc| {
             let mut app = Inspector::default();
@@ -1025,7 +1025,11 @@ impl Inspector {
                 ui.horizontal(|ui| {
                     design::signal_mark(ui);
                     ui.add_space(4.0);
-                    ui.label(semibold("DVB Transport Inspector").size(19.0).color(PAPER));
+                    ui.label(
+                        semibold("Broadcast Stream Inspector")
+                            .size(19.0)
+                            .color(PAPER),
+                    );
                     if self.capture.is_some() || self.pending.is_some() {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
@@ -1164,7 +1168,7 @@ impl eframe::App for Inspector {
                         }
                         if let Some(rate) = c.bitrate {
                             ui.label(mono(format!("{:.2} Mbit/s TS", rate / 1e6)).color(MUTED));
-                            if c.layout.stride != dvbviewer::TS_SIZE
+                            if c.layout.stride != broadcast_stream_inspector::TS_SIZE
                                 && let Some(rate) = c.capture_bitrate()
                             {
                                 ui.label(

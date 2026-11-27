@@ -1,7 +1,7 @@
 //! Recorded presentation timestamps on mpv's file-relative time axis.
 use std::{io, ops::RangeInclusive, sync::Arc};
 
-use dvbviewer::Capture;
+use broadcast_stream_inspector::Capture;
 
 pub(super) type Ranges = Arc<[RangeInclusive<f64>]>;
 

@@ -1,6 +1,6 @@
 use std::io;
 
-use dvbviewer::{Capture, PidInfo, TS_SIZE, model::Section};
+use broadcast_stream_inspector::{Capture, PidInfo, TS_SIZE, model::Section};
 use eframe::egui::Ui;
 
 use super::design::{ALERT, byte_dump, diagnostic, field, heading};

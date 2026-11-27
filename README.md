@@ -1,4 +1,4 @@
-# DVB Transport Inspector
+# Broadcast Stream Inspector
 
 A Rust desktop inspector for DVB-T recordings. It also reads MPEG-TS files recovered from DVB-T2 by a tuner or demodulator.
 
@@ -25,10 +25,17 @@ Input can use 188-, 192-, 204- or 208-byte framing. The file loader extracts the
 
 ## Design
 
-The reader and packet/PID index are shared MPEG-TS infrastructure. The scanner provides normalized packets and diagnostic flags to a `SignallingParser`, which returns the service catalog, events and section observations. DVB-specific tables, joins and descriptor interpretation live in `src/dvb.rs`. An ISDB or ATSC implementation can supply another parser to `Capture::scan` and reuse packet navigation, clock analysis and PES inspection. The desktop and CLI consume the same capture model. A selected PID is reread from the indexed offsets on demand.
+The reader and packet/PID index are shared MPEG-TS infrastructure. The scanner provides normalized packets and diagnostic flags to a `SignallingParser`, which returns the service catalog, events and section observations. DVB-specific tables, joins and descriptor interpretation live in `src/dvb.rs`. An ISDB-T or ATSC 1.0 implementation can supply another parser to `Capture::scan` and reuse packet navigation, clock analysis and PES inspection. The desktop and CLI consume the same capture model. A selected PID is reread from the indexed offsets on demand.
 
 Run `cargo test` for the standard suite. To run the recording regressions, set
 `BSI_CLEAN_CAPTURE` and `BSI_DAMAGED_CAPTURE` to the matching clean and damaged
 fixture paths, then run `cargo test capture_fixture -- --include-ignored`.
 
 With FFmpeg and libmpv installed, run `cargo test playback_uses_the_requested_pid -- --ignored` to check playback of two video PIDs in one service.
+
+## Future work
+
+- **ISDB-T recordings.** Start with a Japanese ISDB-T MPEG-TS capture. Decode ARIB service names and descriptors, list services and their component PIDs, and link those PIDs to the packet inspector. Add programme guide decoding after that first pass.
+- **ATSC 1.0 recordings.** Parse PSIP, link virtual channels to MPEG programmes, and retain major and minor channel numbers and source IDs so guide events can be associated with the right channel.
+- **Shared MPEG-TS signalling.** When adding the second parser, share PAT/PMT handling and section tracking, let each parser supply table names and groups, and expose a standard selector in the desktop and CLI. Verify service discovery and packet navigation against real captures.
+- **ATSC 3.0.** Native captures would require a separate input path for IP-based delivery and service signalling.

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 
-use dvbviewer::{Capture, model::Section};
+use broadcast_stream_inspector::{Capture, model::Section};
 use eframe::egui::{self, Button, Key, Modifiers, ScrollArea, Ui};
 
 use super::{

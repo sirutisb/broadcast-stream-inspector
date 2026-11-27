@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use dvbviewer::Capture;
+use broadcast_stream_inspector::Capture;
 
 fn fixture(variable: &str) -> PathBuf {
     std::env::var_os(variable)
@@ -96,11 +96,7 @@ fn capture_fixture_links_a_service_to_its_audio_and_guide() {
 #[test]
 #[ignore = "requires BSI_DAMAGED_CAPTURE"]
 fn capture_fixture_retains_file_offsets_and_service_catalog_after_damage() {
-    let capture = Capture::open(
-        fixture("BSI_DAMAGED_CAPTURE"),
-        |_, _| {},
-    )
-    .unwrap();
+    let capture = Capture::open(fixture("BSI_DAMAGED_CAPTURE"), |_, _| {}).unwrap();
     assert!(!capture.resyncs.is_empty());
     assert!(capture.pids.values().any(|pid| pid.continuity_errors > 0));
     for &(packet, _) in &capture.resyncs {

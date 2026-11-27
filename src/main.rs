@@ -8,7 +8,7 @@ use std::{
     path::PathBuf,
 };
 
-use dvbviewer::Capture;
+use broadcast_stream_inspector::Capture;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args_os().skip(1);
@@ -17,7 +17,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         .as_deref()
         .is_some_and(|arg| arg == "--help" || arg == "-h")
     {
-        println!("dvbviewer [FILE]\ndvbviewer --inspect FILE [PID]");
+        println!(
+            "broadcast-stream-inspector [FILE]\nbroadcast-stream-inspector --inspect FILE [PID]"
+        );
         return Ok(());
     }
     if first.as_deref().is_some_and(|arg| arg == "--inspect") {
@@ -46,7 +48,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     #[cfg(not(feature = "desktop"))]
     match first {
         Some(path) => Ok(ignore_broken_pipe(inspect(PathBuf::from(path), None))?),
-        None => Err("Usage: dvbviewer --inspect FILE [PID]".into()),
+        None => Err("Usage: broadcast-stream-inspector --inspect FILE [PID]".into()),
     }
 }
 
@@ -70,7 +72,7 @@ fn inspect(path: PathBuf, pid: Option<u16>) -> io::Result<()> {
     )?;
     if let Some(bitrate) = capture.bitrate {
         writeln!(output, "PCR estimate {:.3} Mbit/s TS", bitrate / 1e6)?;
-        if capture.layout.stride != dvbviewer::TS_SIZE
+        if capture.layout.stride != broadcast_stream_inspector::TS_SIZE
             && let Some(file_rate) = capture.capture_bitrate()
         {
             writeln!(

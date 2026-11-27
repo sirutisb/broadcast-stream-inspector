@@ -8,9 +8,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use broadcast_stream_inspector::Capture;
+use broadcast_stream_inspector::model::{Component, Service, ServiceKey};
 use coverage::{Ranges, recorded_ranges};
-use dvbviewer::Capture;
-use dvbviewer::model::{Component, Service, ServiceKey};
 use eframe::egui::{self, Color32, ColorImage, TextureHandle, Ui};
 
 use super::design::{ALERT, INK, LINE, PAPER, SURFACE, TEAL, mono, semibold};
@@ -470,8 +470,10 @@ mod tests {
     #[test]
     #[ignore = "requires FFmpeg and libmpv 0.42 or later"]
     fn playback_uses_the_requested_pid_in_a_service_with_two_videos() {
-        let fixture =
-            std::env::temp_dir().join(format!("dvbviewer-playback-{}.ts", std::process::id()));
+        let fixture = std::env::temp_dir().join(format!(
+            "broadcast-stream-inspector-playback-{}.ts",
+            std::process::id()
+        ));
         struct RemoveFixture(PathBuf);
         impl Drop for RemoveFixture {
             fn drop(&mut self) {
