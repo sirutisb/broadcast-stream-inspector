@@ -492,6 +492,7 @@ dependencies = [
  "dvb-si",
  "eframe",
  "egui_plot",
+ "libloading",
  "mpeg-pes",
  "mpeg-ts",
  "rfd",

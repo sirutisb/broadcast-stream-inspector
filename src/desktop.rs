@@ -1,6 +1,7 @@
 mod design;
 mod details;
 mod explorer;
+mod player;
 
 use details::{PacketDetail, packet_detail, pid_diagnostics, section_detail};
 
@@ -15,9 +16,11 @@ use std::{
     thread,
 };
 
+use dvb_si::tables::pmt::StreamType;
 use dvbviewer::{Capture, PesInfo, model::ServiceKey};
 use eframe::egui::{self, Color32, RichText, ScrollArea, Ui};
 use egui_plot::{Line, Plot, Points};
+use player::Player;
 
 #[derive(Clone, Copy, Default, PartialEq)]
 enum View {
@@ -72,6 +75,7 @@ struct Inspector {
     error: Option<String>,
     view: View,
     service: Option<ServiceKey>,
+    player: Option<Player>,
     pid: Option<u16>,
     packet: usize,
     packet_detail: PacketDetail,
@@ -114,6 +118,7 @@ impl Inspector {
         if self.pending.is_some() {
             return;
         }
+        self.player = None;
         let (send, receive) = mpsc::channel();
         self.target = Some(path.clone());
         self.pending = Some(receive);
@@ -225,6 +230,9 @@ impl Inspector {
                         .on_hover_text(&service.name)
                         .clicked()
                         {
+                            if self.service != Some(service.key) {
+                                self.player = None;
+                            }
                             self.service = Some(service.key);
                         }
                     }
@@ -233,7 +241,12 @@ impl Inspector {
                 return;
             };
             ScrollArea::vertical()
-                .id_salt(("service detail", service.key.service))
+                .id_salt((
+                    "service detail",
+                    service.key.original_network,
+                    service.key.transport_stream,
+                    service.key.service,
+                ))
                 .show(detail, |ui| {
                     heading(ui, &service.name);
                     let subtitle = [&service.provider, &service.kind]
@@ -293,17 +306,31 @@ impl Inspector {
                     if service.components.is_empty() {
                         ui.weak("No components listed.");
                     } else {
-                        let width = ui.available_width() - 60.0;
+                        let width = ui.available_width() - 48.0;
+                        let playing_row = self
+                            .player
+                            .as_ref()
+                            .and_then(|player| {
+                                service
+                                    .components
+                                    .iter()
+                                    .position(|component| component.pid == player.pid)
+                            })
+                            .map(|index| index + 1);
                         egui::Grid::new("components")
                             .spacing([12.0, 10.0])
-                            .max_col_width((width * 0.32).max(72.0))
+                            .max_col_width((width * 0.36).max(72.0))
+                            .with_row_color(move |row, style| {
+                                (Some(row) == playing_row)
+                                    .then_some(style.visuals.selection.bg_fill)
+                            })
                             .show(ui, |ui| {
                                 for (title, fraction) in [
                                     ("PID", 0.13),
-                                    ("Component", 0.34),
+                                    ("Component", 0.36),
                                     ("Type", 0.12),
                                     ("Lang.", 0.13),
-                                    ("Descriptors", 0.22),
+                                    ("Descriptors", 0.26),
                                 ] {
                                     ui.vertical(|ui| {
                                         ui.set_min_width(width * fraction);
@@ -311,11 +338,50 @@ impl Inspector {
                                     });
                                 }
                                 ui.end_row();
-                                for component in &service.components {
+                                for (row, component) in service.components.iter().enumerate() {
                                     if ui.link(mono(component.pid.to_string())).clicked() {
                                         self.select_pid(capture, component.pid);
                                     }
-                                    ui.label(component.label);
+                                    if StreamType::from_u8(component.stream_type).is_video() {
+                                        let active = playing_row == Some(row + 1);
+                                        let play = egui::Button::selectable(
+                                            active,
+                                            format!("▶ {}", component.label),
+                                        )
+                                        .truncate();
+                                        if ui
+                                            .add_enabled(self.pending.is_none(), play)
+                                            .on_hover_text(format!(
+                                                "Play {} · PID {}",
+                                                component.label, component.pid
+                                            ))
+                                            .clicked()
+                                        {
+                                            let unavailable = match capture.pids.get(&component.pid)
+                                            {
+                                                None => Some(
+                                                    "No packets were captured for this video PID.",
+                                                ),
+                                                Some(pid)
+                                                    if pid.scrambled
+                                                        == pid.packets.len() as u64 =>
+                                                {
+                                                    Some("This video PID is scrambled.")
+                                                }
+                                                Some(_) => None,
+                                            };
+                                            self.player = None;
+                                            self.player = Some(Player::start(
+                                                ui.ctx(),
+                                                capture.path.clone(),
+                                                service,
+                                                component,
+                                                unavailable,
+                                            ));
+                                        }
+                                    } else {
+                                        ui.label(component.label);
+                                    }
                                     ui.label(mono(format!("0x{:02X}", component.stream_type)));
                                     ui.label(mono(if component.languages.is_empty() {
                                         "–".into()
@@ -335,6 +401,13 @@ impl Inspector {
                                     ui.end_row();
                                 }
                             });
+                        if self.view == View::Services
+                            && let Some(player) = &mut self.player
+                            && player.service == service.key
+                            && player.show(ui)
+                        {
+                            self.player = None;
+                        }
                     }
                 });
         });
@@ -1151,5 +1224,8 @@ impl eframe::App for Inspector {
                         .show(ui, &capture),
                 }
             });
+        if self.view != View::Services {
+            self.player = None;
+        }
     }
 }

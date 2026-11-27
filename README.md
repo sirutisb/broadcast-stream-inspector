@@ -13,13 +13,15 @@ cargo run --release -- "/path/to/recording.ts"
 
 Open or drop a transport-stream file. The **Services** view links PAT and PMT sections to their component PIDs. **Packets & PIDs** shows offsets, header flags, continuity errors and raw bytes. **PSI / SI** shows assembled sections, exact start and end packets, file offsets, versions, repetition counts and CRC failures. **Programme guide** and **Networks** provide the DVB listings and advertised delivery parameters. Use **Inspect PES** on a component PID to see packet boundaries, payload bytes and PTS/DTS, including the declared shortfall for truncated units. The timing view also plots PCR and estimated PID bitrate.
 
+In **Services → Elementary streams**, click the play control beside a video component to watch that PID in the detail pane. The player uses the first audio track it finds for that service. Playback requires a system installation of libmpv 0.42 or newer. The library is loaded when you start playback.
+
 The headless entry point takes a file and an optional PID in decimal or hexadecimal.
 
 ```sh
 cargo run --release --no-default-features -- --inspect "/path/to/recording.ts" 7012
 ```
 
-Input can use 188-, 192-, 204- or 208-byte framing. The file loader extracts the 188-byte MPEG packet and retains its original sync-byte offset. This release focuses on transport-stream inspection. RF demodulation, raw T2-MI extraction, codec decoding, teletext rendering and DSM-CC reconstruction are future work.
+Input can use 188-, 192-, 204- or 208-byte framing. The file loader extracts the 188-byte MPEG packet and retains its original sync-byte offset. RF demodulation, raw T2-MI extraction, teletext rendering and DSM-CC reconstruction are future work.
 
 ## Design
 
@@ -28,3 +30,5 @@ The reader and packet/PID index are shared MPEG-TS infrastructure. The scanner p
 Run `cargo test` for the standard suite. To run the recording regressions, set
 `BSI_CLEAN_CAPTURE` and `BSI_DAMAGED_CAPTURE` to the matching clean and damaged
 fixture paths, then run `cargo test capture_fixture -- --include-ignored`.
+
+With FFmpeg and libmpv installed, run `cargo test playback_uses_the_requested_pid -- --ignored` to check playback of two video PIDs in one service.
