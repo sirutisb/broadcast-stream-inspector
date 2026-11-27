@@ -1,3 +1,9 @@
+mod design;
+
+use design::{
+    ALERT, INK, MUTED, PAPER, ROW, SURFACE, TEAL, byte_dump, caption, diagnostic, field, heading,
+    list_row, mono, semibold, split,
+};
 use std::{
     io,
     path::PathBuf,
@@ -21,14 +27,25 @@ enum View {
 }
 
 impl View {
-    const TABS: [(Self, &'static str); 6] = [
-        (Self::Services, "Services"),
-        (Self::Packets, "Packets & PIDs"),
-        (Self::Tables, "PSI / SI"),
-        (Self::Guide, "Programme guide"),
-        (Self::Network, "Networks"),
-        (Self::Timing, "Timing"),
+    const TABS: [Self; 6] = [
+        Self::Services,
+        Self::Packets,
+        Self::Tables,
+        Self::Guide,
+        Self::Network,
+        Self::Timing,
     ];
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Services => "Services",
+            Self::Packets => "Packets & PIDs",
+            Self::Tables => "PSI / SI tables",
+            Self::Guide => "Programme guide",
+            Self::Network => "Networks",
+            Self::Timing => "Timing",
+        }
+    }
 }
 
 enum ScanMessage {
@@ -50,8 +67,10 @@ struct Inspector {
     service: Option<ServiceKey>,
     pid: Option<u16>,
     packet: usize,
-    packet_detail: Option<(usize, String)>,
+    packet_detail: Option<(usize, io::Result<[u8; dvbviewer::TS_SIZE]>)>,
+    reveal_packet: bool,
     section: usize,
+    network: usize,
     section_errors_only: bool,
     event: Option<usize>,
     guide_filter: Option<ServiceKey>,
@@ -73,15 +92,7 @@ pub fn run(path: Option<PathBuf>) -> eframe::Result {
         options,
         Box::new(move |cc| {
             let mut app = Inspector::default();
-            let mut visuals = egui::Visuals::dark();
-            visuals.panel_fill = Color32::from_rgb(20, 25, 35);
-            visuals.selection.bg_fill = Color32::from_rgb(28, 86, 100);
-            visuals.hyperlink_color = Color32::from_rgb(126, 220, 204);
-            cc.egui_ctx.set_visuals(visuals);
-            cc.egui_ctx.global_style_mut(|style| {
-                style.spacing.item_spacing = egui::vec2(10.0, 8.0);
-                style.spacing.interact_size.y = 25.0;
-            });
+            design::install(&cc.egui_ctx);
             if let Some(path) = path {
                 app.open(path, &cc.egui_ctx);
             }
@@ -170,6 +181,7 @@ impl Inspector {
 
     fn select_packet(&mut self, packet: usize) {
         self.packet = packet;
+        self.reveal_packet = true;
         self.view = View::Packets;
     }
 
@@ -180,63 +192,83 @@ impl Inspector {
 
     fn services(&mut self, ui: &mut Ui, capture: &Capture) {
         let services = &capture.signalling.services;
-        ui.heading("Services");
         if services.is_empty() {
             ui.label("No service tables were found in this capture.");
             return;
         }
-        ui.columns(2, |columns| {
+        split(ui, 0.34, |list, detail| {
+            list.horizontal(|ui| {
+                caption(ui, &format!("{} services", services.len()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    caption(ui, "SID")
+                });
+            });
             ScrollArea::vertical()
                 .id_salt("service list")
-                .show(&mut columns[0], |ui| {
+                .show(list, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
                     for service in services {
-                        if ui
-                            .selectable_label(
-                                self.service == Some(service.key),
-                                format!("{}    {}", service.key.service, service.name),
-                            )
-                            .clicked()
+                        if list_row(
+                            ui,
+                            self.service == Some(service.key),
+                            &service.name,
+                            &service.key.service.to_string(),
+                        )
+                        .on_hover_text(&service.name)
+                        .clicked()
                         {
                             self.service = Some(service.key);
                         }
                     }
                 });
+            let Some(service) = services.iter().find(|s| Some(s.key) == self.service) else {
+                return;
+            };
             ScrollArea::vertical()
-                .id_salt("service detail")
-                .show(&mut columns[1], |ui| {
-                    let Some(service) = services.iter().find(|s| Some(s.key) == self.service)
-                    else {
-                        return;
-                    };
-                    ui.heading(&service.name);
-                    if !service.provider.is_empty() {
-                        ui.label(&service.provider);
+                .id_salt(("service detail", service.key.service))
+                .show(detail, |ui| {
+                    heading(ui, &service.name);
+                    let subtitle = [&service.provider, &service.kind]
+                        .into_iter()
+                        .map(String::as_str)
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("  ·  ");
+                    if !subtitle.is_empty() {
+                        ui.weak(subtitle);
                     }
-                    if !service.kind.is_empty() {
-                        ui.label(&service.kind);
-                    }
-                    let network = service
-                        .key
-                        .original_network
-                        .map_or("unknown".into(), |id| format!("0x{id:04X}"));
-                    ui.monospace(format!(
-                        "ONID {}   TSID 0x{:04X}   SID {}",
-                        network, service.key.transport_stream, service.key.service
-                    ));
+                    ui.add_space(6.0);
+                    ui.columns_const(|[network, stream, id]| {
+                        field(
+                            network,
+                            "Original network",
+                            service
+                                .key
+                                .original_network
+                                .map_or_else(|| "Unknown".into(), |id| format!("0x{id:04X}")),
+                        );
+                        field(
+                            stream,
+                            "Transport stream",
+                            format!("0x{:04X}", service.key.transport_stream),
+                        );
+                        field(id, "Service ID", service.key.service);
+                    });
                     if service.scrambled {
                         ui.label("Conditional access signalled");
                     }
+                    ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         if ui.button("PAT").clicked() {
                             self.show_table(capture, 0, 0, Some(service.key.transport_stream));
                         }
                         if let Some(pid) = service.pmt_pid
-                            && ui.button(format!("PMT on PID {pid}")).clicked()
+                            && ui.button(format!("PMT · PID {pid}")).clicked()
                         {
                             self.show_table(capture, pid, 2, Some(service.key.service));
                         }
                         if let Some(pid) = service.pcr_pid
-                            && ui.button(format!("PCR on PID {pid}")).clicked()
+                            && ui.button(format!("PCR · PID {pid}")).clicked()
                         {
                             self.pid = Some(pid);
                             self.view = View::Timing;
@@ -247,21 +279,54 @@ impl Inspector {
                             self.view = View::Guide;
                         }
                     });
+                    ui.add_space(10.0);
                     ui.separator();
-                    for component in &service.components {
-                        ui.horizontal_wrapped(|ui| {
-                            if ui.link(format!("PID {}", component.pid)).clicked() {
-                                self.select_pid(capture, component.pid);
-                            }
-                            ui.label(component.label);
-                            if !component.languages.is_empty() {
-                                ui.label(component.languages.join(", "));
-                            }
-                            ui.monospace(format!("0x{:02X}", component.stream_type));
-                            if !component.descriptor_tags.is_empty() {
-                                ui.label(format!("Descriptors {:02X?}", component.descriptor_tags));
-                            }
-                        });
+                    ui.label(semibold("Elementary streams").size(16.0));
+                    if service.components.is_empty() {
+                        ui.weak("No components listed.");
+                    } else {
+                        let width = ui.available_width() - 60.0;
+                        egui::Grid::new("components")
+                            .spacing([12.0, 10.0])
+                            .max_col_width((width * 0.32).max(72.0))
+                            .show(ui, |ui| {
+                                for (title, fraction) in [
+                                    ("PID", 0.13),
+                                    ("Component", 0.34),
+                                    ("Type", 0.12),
+                                    ("Lang.", 0.13),
+                                    ("Descriptors", 0.22),
+                                ] {
+                                    ui.vertical(|ui| {
+                                        ui.set_min_width(width * fraction);
+                                        caption(ui, title);
+                                    });
+                                }
+                                ui.end_row();
+                                for component in &service.components {
+                                    if ui.link(mono(component.pid.to_string())).clicked() {
+                                        self.select_pid(capture, component.pid);
+                                    }
+                                    ui.label(component.label);
+                                    ui.label(mono(format!("0x{:02X}", component.stream_type)));
+                                    ui.label(mono(if component.languages.is_empty() {
+                                        "–".into()
+                                    } else {
+                                        component.languages.join(", ")
+                                    }));
+                                    let tags = component
+                                        .descriptor_tags
+                                        .iter()
+                                        .map(|tag| format!("0x{tag:02X}"))
+                                        .collect::<Vec<_>>();
+                                    ui.label(mono(if tags.is_empty() {
+                                        "–".into()
+                                    } else {
+                                        tags.join(", ")
+                                    }));
+                                    ui.end_row();
+                                }
+                            });
                     }
                 });
         });
@@ -303,138 +368,182 @@ impl Inspector {
     }
 
     fn packets(&mut self, ui: &mut Ui, capture: &Capture) {
-        ui.heading("Packets & PIDs");
         let old_pid = self.pid;
         ui.horizontal(|ui| {
             self.pid_picker(ui, capture);
             ui.label("Packet");
-            ui.add(
-                egui::DragValue::new(&mut self.packet)
-                    .range(0..=capture.packets.len().saturating_sub(1))
-                    .speed(1.0),
-            );
+            self.reveal_packet |= ui
+                .add(
+                    egui::DragValue::new(&mut self.packet)
+                        .range(0..=capture.packets.len().saturating_sub(1))
+                        .speed(1.0),
+                )
+                .changed();
         });
         let filtered = self.pid.and_then(|pid| capture.pids.get(&pid));
+        if self.pid.is_some() && filtered.is_none() {
+            ui.weak("No packets captured on this PID.");
+            return;
+        }
         if self.pid != old_pid
             && let Some(pid) = filtered
         {
-            self.packet = pid.packets[0];
+            self.select_packet(pid.packets[0]);
         }
         if let Some(pid) = filtered {
             ui.horizontal_wrapped(|ui| {
                 let fraction = pid.packets.len() as f64 / capture.packets.len() as f64;
-                ui.label(format!("{:.2}% of packets · {} continuity errors · {} duplicates · {} TEI · {} scrambled",
-                    fraction * 100.0, pid.continuity_errors, pid.duplicates, pid.transport_errors, pid.scrambled));
-                if let Some(rate) = capture.bitrate { ui.label(format!("{:.3} Mbit/s", rate * fraction / 1e6)); }
-                if ui.button("Next continuity error").clicked() {
-                    let after = pid.packets.partition_point(|n| *n <= self.packet);
-                    if let Some(&number) = pid.packets[after..].iter().chain(&pid.packets[..after])
-                        .find(|&&n| capture.packets[n].continuity_error)
-                    { self.packet = number; }
+                ui.label(format!("{:.2}% of packets", fraction * 100.0));
+                diagnostic(ui, pid.continuity_errors, "continuity errors");
+                diagnostic(ui, pid.duplicates, "duplicates");
+                diagnostic(ui, pid.transport_errors, "TEI");
+                ui.weak(format!("{} scrambled", pid.scrambled));
+                if let Some(rate) = capture.bitrate {
+                    ui.label(format!("{:.3} Mbit/s", rate * fraction / 1e6));
                 }
-                if ui.button("Inspect PES").clicked() { self.start_pes(ui.ctx(), capture); }
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        pid.continuity_errors > 0,
+                        egui::Button::new("Next continuity error"),
+                    )
+                    .clicked()
+                {
+                    let after = pid.packets.partition_point(|n| *n <= self.packet);
+                    if let Some(&number) = pid.packets[after..]
+                        .iter()
+                        .chain(&pid.packets[..after])
+                        .find(|&&n| capture.packets[n].continuity_error)
+                    {
+                        self.select_packet(number);
+                    }
+                }
+                if ui.button("Inspect PES").clicked() {
+                    self.start_pes(ui.ctx(), capture);
+                }
             });
         }
-        ui.columns(2, |columns| {
+        split(ui, 0.39, |list, detail| {
             let count = filtered.map_or(capture.packets.len(), |p| p.packets.len());
+            list.horizontal(|ui| {
+                ui.add_space(ui.spacing().button_padding.x);
+                ui.label(
+                    mono(format!(
+                        "{:<8} {:<5} {:<3} {}",
+                        "Packet", "PID", "CC", "Flag"
+                    ))
+                    .color(MUTED),
+                );
+            });
+            if capture.trailing_bytes != 0 || !capture.resyncs.is_empty() {
+                list.colored_label(
+                    ALERT,
+                    format!(
+                        "{} sync recoveries · {} trailing bytes",
+                        capture.resyncs.len(),
+                        capture.trailing_bytes
+                    ),
+                );
+            }
+            let mut scroll = ScrollArea::vertical().id_salt(("packets", self.pid));
+            if std::mem::take(&mut self.reveal_packet) {
+                let row = filtered.map_or(self.packet, |pid| {
+                    pid.packets.partition_point(|&n| n < self.packet)
+                });
+                scroll = scroll
+                    .vertical_scroll_offset(row as f32 * (ROW + list.spacing().item_spacing.y));
+            }
+            scroll.show_rows(list, ROW, count, |ui, range| {
+                for row in range {
+                    let index = filtered.map_or(row, |p| p.packets[row]);
+                    let info = capture.packets[index];
+                    let flags = match (info.transport_error, info.continuity_error, info.start) {
+                        (true, _, _) => "TEI",
+                        (_, true, _) => "Gap",
+                        (_, _, true) => "Start",
+                        _ => "",
+                    };
+                    let label = mono(format!(
+                        "{index:<8} {:<5} {:<3} {flags}",
+                        info.pid, info.continuity
+                    ));
+                    if list_row(ui, self.packet == index, label, "").clicked() {
+                        self.packet = index;
+                    }
+                }
+            });
             ScrollArea::vertical()
-                .id_salt(("packets", self.pid))
-                .max_height(540.0)
-                .show_rows(&mut columns[0], 25.0, count, |ui, range| {
-                    for row in range {
-                        let index = filtered.map_or(row, |p| p.packets[row]);
-                        let info = capture.packets[index];
-                        let flags = match (info.transport_error, info.continuity_error, info.start)
+                .id_salt("packet detail")
+                .show(detail, |ui| {
+                    if let Some(info) = capture.packets.get(self.packet) {
+                        heading(ui, &format!("Packet {}", self.packet));
+                        ui.columns_const(|[offset, pid, cc]| {
+                            field(offset, "File offset", info.offset);
+                            field(pid, "PID", info.pid);
+                            field(cc, "Continuity", info.continuity);
+                        });
+                        let mut flags = Vec::new();
+                        if info.start {
+                            flags.push("Payload start");
+                        }
+                        if info.payload {
+                            flags.push("Payload");
+                        }
+                        if info.adaptation {
+                            flags.push("Adaptation");
+                        }
+                        if info.scrambled {
+                            flags.push("Scrambled");
+                        }
+                        if info.transport_error {
+                            flags.push("Transport error");
+                        }
+                        if info.malformed {
+                            flags.push("Malformed");
+                        }
+                        if info.continuity_error {
+                            flags.push("Continuity error");
+                        }
+                        if info.duplicate {
+                            flags.push("Duplicate");
+                        }
+                        if info.discontinuity {
+                            flags.push("Discontinuity signalled");
+                        }
+                        ui.label(flags.join(" · "));
+                        if self
+                            .packet_detail
+                            .as_ref()
+                            .is_none_or(|(n, _)| *n != self.packet)
                         {
-                            (true, _, _) => "TEI",
-                            (_, true, _) => "Gap",
-                            (_, _, true) => "Start",
-                            _ => "",
-                        };
-                        if ui
-                            .selectable_label(
-                                self.packet == index,
-                                RichText::new(format!(
-                                    "{index:>9}    PID {:>4}    CC {:>2}    {flags}",
-                                    info.pid, info.continuity
-                                ))
-                                .monospace(),
-                            )
-                            .clicked()
-                        {
-                            self.packet = index;
+                            self.packet_detail =
+                                Some((self.packet, capture.packet_bytes(self.packet)));
+                        }
+                        ui.separator();
+                        match &self.packet_detail.as_ref().unwrap().1 {
+                            Ok(bytes) => byte_dump(ui, bytes),
+                            Err(error) => {
+                                ui.colored_label(ALERT, error.to_string());
+                            }
                         }
                     }
                 });
-            let ui = &mut columns[1];
-            if let Some(info) = capture.packets.get(self.packet) {
-                ui.heading(format!("Packet {}", self.packet));
-                ui.label(format!(
-                    "File offset {} · PID {} · continuity {}",
-                    info.offset, info.pid, info.continuity
-                ));
-                let mut flags = Vec::new();
-                if info.start {
-                    flags.push("Payload start");
-                }
-                if info.payload {
-                    flags.push("Payload");
-                }
-                if info.adaptation {
-                    flags.push("Adaptation");
-                }
-                if info.scrambled {
-                    flags.push("Scrambled");
-                }
-                if info.transport_error {
-                    flags.push("Transport error");
-                }
-                if info.malformed {
-                    flags.push("Malformed");
-                }
-                if info.continuity_error {
-                    flags.push("Continuity error");
-                }
-                if info.duplicate {
-                    flags.push("Duplicate");
-                }
-                if info.discontinuity {
-                    flags.push("Discontinuity signalled");
-                }
-                ui.label(flags.join(" · "));
-                if self
-                    .packet_detail
-                    .as_ref()
-                    .is_none_or(|(n, _)| *n != self.packet)
-                {
-                    let dump = capture
-                        .packet_bytes(self.packet)
-                        .map_or_else(|e| e.to_string(), |b| hex(&b));
-                    self.packet_detail = Some((self.packet, dump));
-                }
-                ui.monospace(&self.packet_detail.as_ref().unwrap().1);
-            }
-            if capture.trailing_bytes != 0 || !capture.resyncs.is_empty() {
-                columns[0].label(format!(
-                    "{} sync recoveries · {} trailing bytes",
-                    capture.resyncs.len(),
-                    capture.trailing_bytes
-                ));
-            }
         });
     }
 
     fn tables(&mut self, ui: &mut Ui, capture: &Capture) {
-        ui.heading("PSI / SI");
         let signalling = &capture.signalling;
-        ui.label(format!(
-            "{} distinct sections · {} CRC failures · {} malformed sections · {} interrupted · {} same-version changes",
-            signalling.sections.len(),
-            signalling.crc_errors,
-            signalling.invalid_sections,
-            signalling.interrupted_sections,
-            signalling.unchanged_version_updates
-        ));
+        ui.horizontal_wrapped(|ui| {
+            diagnostic(ui, signalling.crc_errors, "CRC failures");
+            diagnostic(ui, signalling.invalid_sections, "malformed");
+            diagnostic(ui, signalling.interrupted_sections, "interrupted");
+            diagnostic(
+                ui,
+                signalling.unchanged_version_updates,
+                "same-version changes",
+            );
+        });
         ui.checkbox(&mut self.section_errors_only, "Show invalid sections only");
         let errors = self.section_errors_only.then(|| {
             signalling
@@ -461,47 +570,64 @@ impl Inspector {
         {
             self.section = errors[0];
         }
-        ui.columns(2, |columns| {
+        split(ui, 0.37, |list, detail| {
+            caption(list, &format!("{row_count} sections"));
             ScrollArea::vertical()
                 .id_salt(("section list", self.section_errors_only))
-                .show_rows(&mut columns[0], 25.0, row_count, |ui, rows| {
+                .show_rows(list, ROW, row_count, |ui, rows| {
                     for row in rows {
                         let index = errors.as_ref().map_or(row, |errors| errors[row]);
                         let section = &signalling.sections[index];
                         let version = section
                             .version
                             .map_or(String::new(), |v| format!(" · v{v}"));
-                        if ui
-                            .selectable_label(
-                                self.section == index,
-                                format!(
-                                    "{} · PID {} · 0x{:02X}{}",
-                                    section.name, section.pid, section.table_id, version
-                                ),
-                            )
-                            .clicked()
+                        let label =
+                            format!("{} · 0x{:02X}{version}", section.name, section.table_id);
+                        if list_row(
+                            ui,
+                            self.section == index,
+                            &label,
+                            &format!("PID {}", section.pid),
+                        )
+                        .on_hover_text(label)
+                        .clicked()
                         {
                             self.section = index;
                         }
                     }
                 });
             if let Some(s) = signalling.sections.get(self.section) {
-                ScrollArea::both()
-                    .id_salt("section bytes")
-                    .show(&mut columns[1], |ui| {
-                        ui.heading(&s.name);
+                ScrollArea::vertical()
+                    .id_salt(("section bytes", self.section))
+                    .show(detail, |ui| {
+                        heading(ui, &s.name);
+                        if let Some(issue) = s.issue {
+                            ui.colored_label(ALERT, format!("Invalid section · {issue:?}"));
+                        }
                         if let (Some(extension), Some(number), Some(last), Some(version)) =
                             (s.extension, s.number, s.last_number, s.version)
                         {
-                            let status = if s.current == Some(false) { "next" } else { "current at transmission" };
-                            ui.monospace(format!("Extension 0x{extension:04X} · section {number}/{last} · v{version} · {status}"));
+                            ui.columns_const(|[ext, section, ver]| {
+                                field(ext, "Extension", format!("0x{extension:04X}"));
+                                field(section, "Section / last", format!("{number} / {last}"));
+                                field(ver, "Version", version);
+                            });
+                            ui.weak(if s.current == Some(false) {
+                                "Next at transmission"
+                            } else {
+                                "Current at transmission"
+                            });
                         }
                         if let (Some(min), Some(max)) = (s.min_gap, s.max_gap) {
-                            ui.label(format!("{} occurrences · {min}–{max} packets between starts", s.occurrences));
+                            let repeats = format!(
+                                "{} occurrences · {min}–{max} packets between starts",
+                                s.occurrences
+                            );
+                            ui.label(repeats);
                         } else {
                             ui.label("One occurrence");
                         }
-                        ui.label(format!("Section starts at file offset {}", s.first_offset));
+                        ui.label(format!("File offset {}", s.first_offset));
                         ui.horizontal_wrapped(|ui| {
                             for (label, packet) in [
                                 ("Start", s.first_packet),
@@ -521,14 +647,13 @@ impl Inspector {
                             ui.label(line);
                         }
                         ui.separator();
-                        ui.monospace(hex(&s.bytes));
+                        byte_dump(ui, &s.bytes);
                     });
             }
         });
     }
 
     fn guide(&mut self, ui: &mut Ui, capture: &Capture) {
-        ui.heading("Programme guide");
         let names = |key| {
             capture
                 .signalling
@@ -562,64 +687,130 @@ impl Inspector {
                 ..events.partition_point(|e| e.service <= key)
         });
         if range.is_empty() {
-            ui.label("No guide events for this selection.");
+            ui.weak("No guide events for this selection.");
+            return;
         }
-        if let Some(event) = self.event.and_then(|i| events.get(i)) {
-            ui.heading(&event.title);
-            ui.label(format!(
-                "{} · {} min · {}",
-                names(event.service),
-                event.duration.unwrap_or(0) / 60,
-                event.language
-            ));
-            ui.label(&event.description);
-        }
-        ScrollArea::vertical().id_salt("guide events").show_rows(
-            ui,
-            25.0,
-            range.len(),
-            |ui, rows| {
-                for row in rows {
-                    let index = range.start + row;
-                    let event = &events[index];
-                    if ui
-                        .selectable_label(
-                            self.event == Some(index),
-                            format!(
-                                "{}   {}   {}",
-                                event.start_utc.as_deref().unwrap_or("Unknown time"),
-                                names(event.service),
-                                event.title
-                            ),
+        let selected = *self.event.get_or_insert(range.start);
+        split(ui, 0.52, |list, detail| {
+            caption(list, &format!("{} events", range.len()));
+            ScrollArea::vertical()
+                .id_salt((
+                    "guide events",
+                    self.guide_filter
+                        .map(|s| (s.original_network, s.transport_stream, s.service)),
+                ))
+                .show_rows(list, ROW, range.len(), |ui, rows| {
+                    for row in rows {
+                        let index = range.start + row;
+                        let event = &events[index];
+                        let time = event.start_utc.as_deref().unwrap_or("Unknown time");
+                        let label = if event.title.is_empty() {
+                            "Untitled event"
+                        } else {
+                            &event.title
+                        };
+                        let listing = if self.guide_filter.is_none() {
+                            format!("{label}  ·  {}", names(event.service))
+                        } else {
+                            label.to_owned()
+                        };
+                        if list_row(
+                            ui,
+                            selected == index,
+                            &listing,
+                            &time.trim_end_matches('Z').replace('T', " "),
                         )
+                        .on_hover_text(listing)
                         .clicked()
-                    {
-                        self.event = Some(index);
+                        {
+                            self.event = Some(index);
+                        }
                     }
-                }
-            },
-        );
+                });
+            if let Some(event) = self.event.and_then(|i| events.get(i)) {
+                ScrollArea::vertical()
+                    .id_salt(("guide detail", self.event))
+                    .show(detail, |ui| {
+                        caption(ui, &names(event.service));
+                        heading(
+                            ui,
+                            if event.title.is_empty() {
+                                "Untitled event"
+                            } else {
+                                &event.title
+                            },
+                        );
+                        ui.add_space(4.0);
+                        field(
+                            ui,
+                            "Start (UTC)",
+                            event.start_utc.as_deref().unwrap_or("Unknown"),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            if let Some(seconds) = event.duration {
+                                ui.label(format!("{} min", seconds / 60));
+                            }
+                            if !event.language.is_empty() {
+                                ui.weak(&event.language);
+                            }
+                        });
+                        if !event.description.is_empty() {
+                            ui.separator();
+                            ui.label(&event.description);
+                        }
+                    });
+            }
+        });
     }
 
     fn networks(&mut self, ui: &mut Ui, capture: &Capture) {
-        ui.heading("Networks");
-        if capture.signalling.networks.is_empty() {
-            ui.label("No network information was found.");
+        let networks = &capture.signalling.networks;
+        if networks.is_empty() {
+            ui.weak("No network information was found.");
+            return;
         }
-        ScrollArea::vertical().show(ui, |ui| {
-            for network in &capture.signalling.networks {
-                ui.heading(format!("{}  ·  Network {}", network.name, network.id));
-                for delivery in &network.deliveries {
-                    ui.label(format!(
-                        "{}  ·  ONID {} / TSID {}  ·  {}",
-                        delivery.system,
-                        delivery.original_network,
-                        delivery.transport_stream,
-                        delivery.parameters
-                    ));
+        split(ui, 0.34, |list, detail| {
+            caption(list, &format!("Networks ({})", networks.len()));
+            ScrollArea::vertical().id_salt("networks").show(list, |ui| {
+                for (index, network) in networks.iter().enumerate() {
+                    let name = if network.name.is_empty() {
+                        "Unnamed network"
+                    } else {
+                        &network.name
+                    };
+                    if list_row(ui, self.network == index, name, &network.id.to_string()).clicked()
+                    {
+                        self.network = index;
+                    }
                 }
-                ui.separator();
-            }
+            });
+            let network = &networks[self.network];
+            ScrollArea::vertical()
+                .id_salt(("deliveries", self.network))
+                .show(detail, |ui| {
+                    heading(
+                        ui,
+                        if network.name.is_empty() {
+                            "Unnamed network"
+                        } else {
+                            &network.name
+                        },
+                    );
+                    ui.weak(format!(
+                        "Network {} · {} delivery entries",
+                        network.id,
+                        network.deliveries.len()
+                    ));
+                    for delivery in &network.deliveries {
+                        ui.separator();
+                        ui.strong(delivery.system);
+                        ui.label(mono(format!(
+                            "ONID {}    TSID {}",
+                            delivery.original_network, delivery.transport_stream
+                        )));
+                        ui.label(&delivery.parameters);
+                    }
+                });
         });
     }
 
@@ -657,7 +848,6 @@ impl Inspector {
     }
 
     fn timing(&mut self, ui: &mut Ui, capture: &Capture) {
-        ui.heading("Timing");
         ui.horizontal(|ui| {
             self.pid_picker(ui, capture);
             if ui
@@ -706,199 +896,351 @@ impl Inspector {
             pid
         };
         let clock = &capture.pids[&clock_pid].clock;
-        Plot::new(("timing", pid))
-            .height(255.0)
-            .x_axis_label("Packet number")
-            .y_axis_label("Clock seconds (wire values)")
-            .legend(egui_plot::Legend::default())
-            .show(ui, |plot| {
-                if !clock.is_empty() {
-                    let step = clock.len().div_ceil(20_000);
-                    plot.points(
-                        Points::new(
-                            format!("PCR · PID {clock_pid}"),
-                            clock
-                                .iter()
-                                .step_by(step)
-                                .map(|p| [p.packet as f64, p.ticks as f64 / 27e6])
-                                .collect::<Vec<_>>(),
-                        )
-                        .radius(2.0),
-                    );
-                }
-                if show_pes {
-                    plot.points(
-                        Points::new(
-                            "PTS",
-                            self.pes
-                                .iter()
-                                .filter_map(|p| Some([p.packet as f64, p.pts? as f64 / 90e3]))
-                                .collect::<Vec<_>>(),
-                        )
-                        .radius(2.0),
-                    );
-                    plot.points(
-                        Points::new(
-                            "DTS",
-                            self.pes
-                                .iter()
-                                .filter_map(|p| Some([p.packet as f64, p.dts? as f64 / 90e3]))
-                                .collect::<Vec<_>>(),
-                        )
-                        .radius(2.0),
-                    );
-                }
-            });
-        if let Some(rate) = capture.bitrate {
-            let width = capture.packets.len().div_ceil(160).max(1);
-            let buckets: Vec<_> = (0..capture.packets.len())
-                .step_by(width)
-                .map(|start| {
-                    let end = (start + width).min(capture.packets.len());
-                    let first = stats.packets.partition_point(|n| *n < start);
-                    let last = stats.packets.partition_point(|n| *n < end);
-                    let rate = rate / 1e6 * (last - first) as f64 / (end - start) as f64;
-                    [start as f64, rate]
-                })
-                .collect();
-            Plot::new(("bitrate", pid))
-                .height(135.0)
-                .x_axis_label("Packet number")
-                .y_axis_label("Mbit/s")
-                .show(ui, |plot| {
-                    plot.line(Line::new("Estimated PID bitrate", buckets));
-                });
-        }
-        if show_pes && self.pes_job.is_none() {
-            ui.label(format!(
-                "{} PES units{}",
-                self.pes.len(),
-                if self.pes_limited {
-                    " (first 20,000 shown)"
-                } else {
-                    ""
-                }
-            ));
-            ui.columns(2, |columns| {
-                ScrollArea::vertical().id_salt("pes rows").show_rows(
-                    &mut columns[0],
-                    25.0,
-                    self.pes.len(),
-                    |ui, rows| {
-                        for row in rows {
-                            let pes = &self.pes[row];
-                            if ui
-                                .selectable_label(
-                                    self.pes_row == row,
-                                    format!(
-                                        "Packet {} · stream 0x{:02X} · {} bytes",
-                                        pes.packet, pes.stream_id, pes.payload_bytes
-                                    ),
+        ScrollArea::vertical()
+            .id_salt(("timing detail", pid))
+            .show(ui, |ui| {
+                caption(ui, "Clock timestamps");
+                Plot::new(("timing", pid))
+                    .height(255.0)
+                    .x_axis_label("Packet number")
+                    .y_axis_label("Clock seconds (wire values)")
+                    .legend(egui_plot::Legend::default())
+                    .show(ui, |plot| {
+                        if !clock.is_empty() {
+                            let step = clock.len().div_ceil(20_000);
+                            plot.points(
+                                Points::new(
+                                    format!("PCR · PID {clock_pid}"),
+                                    clock
+                                        .iter()
+                                        .step_by(step)
+                                        .map(|p| [p.packet as f64, p.ticks as f64 / 27e6])
+                                        .collect::<Vec<_>>(),
                                 )
-                                .clicked()
-                            {
-                                self.pes_row = row;
+                                .color(TEAL)
+                                .radius(2.0),
+                            );
+                        }
+                        if show_pes {
+                            plot.points(
+                                Points::new(
+                                    "PTS",
+                                    self.pes
+                                        .iter()
+                                        .filter_map(|p| {
+                                            Some([p.packet as f64, p.pts? as f64 / 90e3])
+                                        })
+                                        .collect::<Vec<_>>(),
+                                )
+                                .color(Color32::from_rgb(45, 86, 157))
+                                .radius(2.0),
+                            );
+                            plot.points(
+                                Points::new(
+                                    "DTS",
+                                    self.pes
+                                        .iter()
+                                        .filter_map(|p| {
+                                            Some([p.packet as f64, p.dts? as f64 / 90e3])
+                                        })
+                                        .collect::<Vec<_>>(),
+                                )
+                                .color(Color32::from_rgb(160, 87, 34))
+                                .radius(2.0),
+                            );
+                        }
+                    });
+                if let Some(rate) = capture.bitrate {
+                    let width = capture.packets.len().div_ceil(160).max(1);
+                    let buckets: Vec<_> = (0..capture.packets.len())
+                        .step_by(width)
+                        .map(|start| {
+                            let end = (start + width).min(capture.packets.len());
+                            let first = stats.packets.partition_point(|n| *n < start);
+                            let last = stats.packets.partition_point(|n| *n < end);
+                            let rate = rate / 1e6 * (last - first) as f64 / (end - start) as f64;
+                            [start as f64, rate]
+                        })
+                        .collect();
+                    caption(ui, "Estimated PID bitrate");
+                    Plot::new(("bitrate", pid))
+                        .height(135.0)
+                        .x_axis_label("Packet number")
+                        .y_axis_label("Mbit/s")
+                        .show(ui, |plot| {
+                            plot.line(Line::new("Estimated PID bitrate", buckets).color(TEAL));
+                        });
+                }
+                if show_pes && self.pes_job.is_none() {
+                    ui.label(format!(
+                        "{} PES units{}",
+                        self.pes.len(),
+                        if self.pes_limited {
+                            " (first 20,000 shown)"
+                        } else {
+                            ""
+                        }
+                    ));
+                    ui.columns(2, |columns| {
+                        ScrollArea::vertical()
+                            .max_height(300.0)
+                            .id_salt("pes rows")
+                            .show_rows(&mut columns[0], ROW, self.pes.len(), |ui, rows| {
+                                for row in rows {
+                                    let pes = &self.pes[row];
+                                    if list_row(
+                                        ui,
+                                        self.pes_row == row,
+                                        format!("Packet {} · 0x{:02X}", pes.packet, pes.stream_id),
+                                        &format!("{} bytes", pes.payload_bytes),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.pes_row = row;
+                                    }
+                                }
+                            });
+                        if let Some(pes) = self.pes.get(self.pes_row) {
+                            let number = pes.packet;
+                            let ui = &mut columns[1];
+                            let jump = ui.link(format!("Open TS packet {number}")).clicked();
+                            for (label, value) in [("PTS", pes.pts), ("DTS", pes.dts)] {
+                                if let Some(ticks) = value {
+                                    ui.label(mono(format!("{label}   {ticks} ticks (90 kHz)")));
+                                }
+                            }
+                            if let Some(missing) = pes.missing_bytes {
+                                ui.colored_label(
+                                    ALERT,
+                                    format!("Truncated PES · {missing} declared bytes missing"),
+                                );
+                            } else if pes.interrupted {
+                                ui.colored_label(
+                                    ALERT,
+                                    "PES interrupted by a transport error or discontinuity",
+                                );
+                            }
+                            byte_dump(ui, &pes.prefix);
+                            if jump {
+                                self.select_packet(number);
                             }
                         }
-                    },
-                );
-                if let Some(pes) = self.pes.get(self.pes_row) {
-                    let number = pes.packet;
-                    if columns[1]
-                        .link(format!("Open TS packet {number}"))
-                        .clicked()
-                    {
-                        self.select_packet(number);
-                    }
-                    if let Some(pes) = self.pes.get(self.pes_row) {
-                        columns[1].label(format!(
-                            "PTS {:?} · DTS {:?} (90 kHz ticks)",
-                            pes.pts, pes.dts
-                        ));
-                        if let Some(missing) = pes.missing_bytes {
-                            columns[1].colored_label(
-                                Color32::LIGHT_RED,
-                                format!("Truncated PES · {missing} declared bytes missing"),
-                            );
-                        } else if pes.interrupted {
-                            columns[1].colored_label(
-                                Color32::LIGHT_RED,
-                                "PES interrupted by a transport error or discontinuity",
-                            );
-                        }
-                        columns[1].monospace(hex(&pes.prefix));
-                    }
+                    });
                 }
             });
-        }
     }
 }
 
-impl eframe::App for Inspector {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        self.poll();
-        let context = ui.ctx().clone();
-        if let Some(path) =
-            context.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()))
-        {
-            self.open(path, &context);
+impl Inspector {
+    fn pick_capture(&mut self, ctx: &egui::Context) {
+        if let Some(path) = rfd::FileDialog::new().pick_file() {
+            self.open(path, ctx);
         }
-        egui::CentralPanel::default().show_inside(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading(RichText::new("DVB Transport Inspector").color(Color32::from_rgb(126, 220, 204)));
-                if ui.add_enabled(self.pending.is_none(), egui::Button::new("Open capture…")).clicked()
-                    && let Some(path) = rfd::FileDialog::new().pick_file()
-                { self.open(path, &context); }
-            });
-            if let Some(error) = &self.error { ui.colored_label(Color32::LIGHT_RED, error); }
-            if self.pending.is_some() {
-                let file = self.target.as_ref().and_then(|p| p.file_name()).unwrap_or_default().to_string_lossy();
-                ui.add(egui::ProgressBar::new(self.loading).text(format!("Reading {file}")));
-            }
-            let Some(capture) = self.capture.clone() else {
-                if self.pending.is_none() {
-                    ui.add_space(28.0);
-                    ui.label("Open or drop a DVB-T transport-stream recording to inspect its services and packets.");
-                }
-                return;
-            };
-            ui.horizontal_wrapped(|ui| {
-                ui.strong(capture.path.file_name().unwrap_or_default().to_string_lossy());
-                ui.label(format!("{} packets · {} PIDs · {}-byte framing",
-                    capture.packets.len(), capture.pids.len(), capture.layout.stride));
-                if let Some(rate) = capture.bitrate {
-                    ui.label(format!("{:.2} Mbit/s TS", rate / 1e6));
-                    if capture.layout.stride != dvbviewer::TS_SIZE && let Some(file_rate) = capture.capture_bitrate() {
-                        ui.label(format!("{:.2} Mbit/s including framing", file_rate / 1e6));
+    }
+
+    fn masthead(&mut self, ui: &mut Ui) {
+        egui::Frame::new()
+            .fill(INK)
+            .inner_margin(egui::Margin::symmetric(22, 12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    design::signal_mark(ui);
+                    ui.add_space(4.0);
+                    ui.label(semibold("DVB Transport Inspector").size(19.0).color(PAPER));
+                    if self.capture.is_some() || self.pending.is_some() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    self.pending.is_none(),
+                                    egui::Button::new("Open capture…"),
+                                )
+                                .clicked()
+                            {
+                                self.pick_capture(ui.ctx());
+                            }
+                            if let Some(capture) = &self.capture {
+                                let file = capture
+                                    .path
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy();
+                                ui.add(
+                                    egui::Label::new(RichText::new(file).color(PAPER)).truncate(),
+                                )
+                                .on_hover_text(capture.path.display().to_string());
+                            }
+                        });
                     }
-                }
+                });
             });
-            ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                for (view, name) in View::TABS { ui.selectable_value(&mut self.view, view, name); }
+    }
+
+    fn navigation(&mut self, ui: &mut Ui) {
+        egui::Frame::new()
+            .fill(SURFACE)
+            .inner_margin(egui::Margin::symmetric(18, 0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for view in View::TABS {
+                        let active = self.view == view;
+                        let text =
+                            RichText::new(view.title()).color(if active { TEAL } else { INK });
+                        let response = ui.add(
+                            egui::Button::selectable(active, text)
+                                .frame_when_inactive(false)
+                                .min_size(egui::vec2(0.0, 40.0)),
+                        );
+                        if active {
+                            ui.painter().hline(
+                                response.rect.x_range().shrink(5.0),
+                                response.rect.bottom() - 1.0,
+                                egui::Stroke::new(2.5, TEAL),
+                            );
+                        }
+                        if response.clicked() {
+                            self.view = view;
+                        }
+                    }
+                });
             });
-            ui.separator();
-            match self.view {
-                View::Services => self.services(ui, &capture),
-                View::Packets => self.packets(ui, &capture),
-                View::Tables => self.tables(ui, &capture),
-                View::Guide => self.guide(ui, &capture),
-                View::Network => self.networks(ui, &capture),
-                View::Timing => self.timing(ui, &capture),
-            }
+    }
+
+    fn welcome(&mut self, ui: &mut Ui) {
+        let width = ui.available_width().min(474.0);
+        ui.add_space(((ui.available_height() - 260.0) * 0.45).max(12.0));
+        ui.vertical_centered(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    design::packet_diagram(ui);
+                    ui.add_space(18.0);
+                    ui.label(semibold("Open a transport stream").size(32.0).color(INK));
+                    ui.label(
+                        RichText::new(
+                            "Drop a recording here to inspect its services, packets and timing.",
+                        )
+                        .color(MUTED),
+                    );
+                    ui.add_space(9.0);
+                    ui.horizontal(|ui| {
+                        let button = egui::Button::new(semibold("Open capture…").color(PAPER))
+                            .fill(TEAL)
+                            .min_size(egui::vec2(126.0, 34.0));
+                        if ui.add(button).clicked() {
+                            self.pick_capture(ui.ctx());
+                        }
+                        ui.weak(ui.ctx().format_shortcut(&OPEN_CAPTURE));
+                    });
+                },
+            );
         });
     }
 }
 
-fn hex(data: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut out = String::new();
-    for (row, bytes) in data.chunks(16).enumerate() {
-        let _ = write!(out, "{:04X}  ", row * 16);
-        for byte in bytes {
-            let _ = write!(out, "{byte:02X} ");
+const OPEN_CAPTURE: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::O);
+
+impl eframe::App for Inspector {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.poll();
+        let ctx = ui.ctx().clone();
+        if let Some(path) = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone())) {
+            self.open(path, &ctx);
         }
-        out.push('\n');
+        if self.pending.is_none() && ctx.input_mut(|i| i.consume_shortcut(&OPEN_CAPTURE)) {
+            self.pick_capture(&ctx);
+        }
+        let capture = self.capture.clone();
+        egui::Panel::top("toolbar")
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE)
+            .show_inside(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                self.masthead(ui);
+                if capture.is_some() {
+                    self.navigation(ui);
+                }
+            });
+        egui::Panel::bottom("capture status")
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(SURFACE)
+                    .inner_margin(egui::Margin::symmetric(22, 5)),
+            )
+            .show_inside(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 16.0;
+                    if let Some(c) = &capture {
+                        for value in [
+                            format!("{} packets", c.packets.len()),
+                            format!("{} PIDs", c.pids.len()),
+                            format!("{}-byte framing", c.layout.stride),
+                        ] {
+                            ui.label(mono(value).color(MUTED));
+                        }
+                        if let Some(rate) = c.bitrate {
+                            ui.label(mono(format!("{:.2} Mbit/s TS", rate / 1e6)).color(MUTED));
+                            if c.layout.stride != dvbviewer::TS_SIZE
+                                && let Some(rate) = c.capture_bitrate()
+                            {
+                                ui.label(
+                                    mono(format!("{:.2} Mbit/s with framing", rate / 1e6))
+                                        .color(MUTED),
+                                );
+                            }
+                        }
+                    } else {
+                        ui.weak("Supported framing");
+                        ui.label(mono("188 / 192 / 204 / 208 bytes").color(MUTED));
+                    }
+                });
+            });
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(PAPER)
+                    .inner_margin(egui::Margin::symmetric(22, 16)),
+            )
+            .show_inside(ui, |ui| {
+                if let Some(error) = &self.error {
+                    ui.colored_label(ALERT, error);
+                }
+                if self.pending.is_some() {
+                    let file = self
+                        .target
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .unwrap_or_default()
+                        .to_string_lossy();
+                    ui.label(format!("Reading {file}"));
+                    ui.add(
+                        egui::ProgressBar::new(self.loading)
+                            .show_percentage()
+                            .fill(TEAL),
+                    );
+                }
+                let Some(capture) = capture else {
+                    if self.pending.is_none() {
+                        self.welcome(ui);
+                    }
+                    return;
+                };
+                ui.heading(self.view.title());
+                ui.add_space(3.0);
+                match self.view {
+                    View::Services => self.services(ui, &capture),
+                    View::Packets => self.packets(ui, &capture),
+                    View::Tables => self.tables(ui, &capture),
+                    View::Guide => self.guide(ui, &capture),
+                    View::Network => self.networks(ui, &capture),
+                    View::Timing => self.timing(ui, &capture),
+                }
+            });
     }
-    out
 }
