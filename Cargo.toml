@@ -1,0 +1,17 @@
+[package]
+name = "dvbviewer"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+
+[features]
+default = ["desktop"]
+desktop = ["dep:eframe", "dep:egui_plot", "dep:rfd"]
+
+[dependencies]
+dvb-si = { version = "16.0.0", features = ["ts"] }
+mpeg-ts = "0.10.0"
+mpeg-pes = "0.9"
+eframe = { version = "0.34", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"], optional = true }
+egui_plot = { version = "0.35", optional = true }
+rfd = { version = "0.17", optional = true }
