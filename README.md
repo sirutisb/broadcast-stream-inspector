@@ -25,6 +25,8 @@ Input can use 188-, 192-, 204- or 208-byte framing. The file loader extracts the
 
 ## Design
 
+The [high-level design guide](DVB-INSPECTOR-DESIGN.md) explains the broadcast concepts, walks through a recording and maps the inspection workflow to the code.
+
 The reader and packet/PID index are shared MPEG-TS infrastructure. The scanner provides normalized packets and diagnostic flags to a `SignallingParser`, which returns the service catalog, events and section observations. DVB-specific tables, joins and descriptor interpretation live in `src/dvb.rs`. An ISDB-T or ATSC 1.0 implementation can supply another parser to `Capture::scan` and reuse packet navigation, clock analysis and PES inspection. The desktop and CLI consume the same capture model. A selected PID is reread from the indexed offsets on demand.
 
 Run `cargo test` for the standard suite. To run the recording regressions, set
