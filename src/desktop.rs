@@ -1,4 +1,8 @@
 mod design;
+mod details;
+mod explorer;
+
+use details::{PacketDetail, packet_detail, pid_diagnostics, section_detail};
 
 use design::{
     ALERT, INK, MUTED, PAPER, ROW, SURFACE, TEAL, byte_dump, caption, diagnostic, field, heading,
@@ -24,16 +28,18 @@ enum View {
     Guide,
     Network,
     Timing,
+    Explorer,
 }
 
 impl View {
-    const TABS: [Self; 6] = [
+    const TABS: [Self; 7] = [
         Self::Services,
         Self::Packets,
         Self::Tables,
         Self::Guide,
         Self::Network,
         Self::Timing,
+        Self::Explorer,
     ];
 
     fn title(self) -> &'static str {
@@ -44,6 +50,7 @@ impl View {
             Self::Guide => "Programme guide",
             Self::Network => "Networks",
             Self::Timing => "Timing",
+            Self::Explorer => "Explorer",
         }
     }
 }
@@ -67,7 +74,8 @@ struct Inspector {
     service: Option<ServiceKey>,
     pid: Option<u16>,
     packet: usize,
-    packet_detail: Option<(usize, io::Result<[u8; dvbviewer::TS_SIZE]>)>,
+    packet_detail: PacketDetail,
+    explorer: Option<explorer::Explorer>,
     reveal_packet: bool,
     section: usize,
     network: usize,
@@ -392,15 +400,7 @@ impl Inspector {
         }
         if let Some(pid) = filtered {
             ui.horizontal_wrapped(|ui| {
-                let fraction = pid.packets.len() as f64 / capture.packets.len() as f64;
-                ui.label(format!("{:.2}% of packets", fraction * 100.0));
-                diagnostic(ui, pid.continuity_errors, "continuity errors");
-                diagnostic(ui, pid.duplicates, "duplicates");
-                diagnostic(ui, pid.transport_errors, "TEI");
-                ui.weak(format!("{} scrambled", pid.scrambled));
-                if let Some(rate) = capture.bitrate {
-                    ui.label(format!("{:.3} Mbit/s", rate * fraction / 1e6));
-                }
+                pid_diagnostics(ui, capture, pid);
             });
             ui.horizontal_wrapped(|ui| {
                 if ui
@@ -476,58 +476,7 @@ impl Inspector {
             ScrollArea::vertical()
                 .id_salt("packet detail")
                 .show(detail, |ui| {
-                    if let Some(info) = capture.packets.get(self.packet) {
-                        heading(ui, &format!("Packet {}", self.packet));
-                        ui.columns_const(|[offset, pid, cc]| {
-                            field(offset, "File offset", info.offset);
-                            field(pid, "PID", info.pid);
-                            field(cc, "Continuity", info.continuity);
-                        });
-                        let mut flags = Vec::new();
-                        if info.start {
-                            flags.push("Payload start");
-                        }
-                        if info.payload {
-                            flags.push("Payload");
-                        }
-                        if info.adaptation {
-                            flags.push("Adaptation");
-                        }
-                        if info.scrambled {
-                            flags.push("Scrambled");
-                        }
-                        if info.transport_error {
-                            flags.push("Transport error");
-                        }
-                        if info.malformed {
-                            flags.push("Malformed");
-                        }
-                        if info.continuity_error {
-                            flags.push("Continuity error");
-                        }
-                        if info.duplicate {
-                            flags.push("Duplicate");
-                        }
-                        if info.discontinuity {
-                            flags.push("Discontinuity signalled");
-                        }
-                        ui.label(flags.join(" · "));
-                        if self
-                            .packet_detail
-                            .as_ref()
-                            .is_none_or(|(n, _)| *n != self.packet)
-                        {
-                            self.packet_detail =
-                                Some((self.packet, capture.packet_bytes(self.packet)));
-                        }
-                        ui.separator();
-                        match &self.packet_detail.as_ref().unwrap().1 {
-                            Ok(bytes) => byte_dump(ui, bytes),
-                            Err(error) => {
-                                ui.colored_label(ALERT, error.to_string());
-                            }
-                        }
-                    }
+                    packet_detail(ui, capture, self.packet, &mut self.packet_detail);
                 });
         });
     }
@@ -600,54 +549,10 @@ impl Inspector {
                 ScrollArea::vertical()
                     .id_salt(("section bytes", self.section))
                     .show(detail, |ui| {
-                        heading(ui, &s.name);
-                        if let Some(issue) = s.issue {
-                            ui.colored_label(ALERT, format!("Invalid section · {issue:?}"));
-                        }
-                        if let (Some(extension), Some(number), Some(last), Some(version)) =
-                            (s.extension, s.number, s.last_number, s.version)
-                        {
-                            ui.columns_const(|[ext, section, ver]| {
-                                field(ext, "Extension", format!("0x{extension:04X}"));
-                                field(section, "Section / last", format!("{number} / {last}"));
-                                field(ver, "Version", version);
-                            });
-                            ui.weak(if s.current == Some(false) {
-                                "Next at transmission"
-                            } else {
-                                "Current at transmission"
-                            });
-                        }
-                        if let (Some(min), Some(max)) = (s.min_gap, s.max_gap) {
-                            let repeats = format!(
-                                "{} occurrences · {min}–{max} packets between starts",
-                                s.occurrences
-                            );
-                            ui.label(repeats);
-                        } else {
-                            ui.label("One occurrence");
-                        }
-                        ui.label(format!("File offset {}", s.first_offset));
-                        ui.horizontal_wrapped(|ui| {
-                            for (label, packet) in [
-                                ("Start", s.first_packet),
-                                ("End", s.first_completed),
-                                ("Last repeat", s.last_start),
-                            ] {
-                                if label == "Last repeat" && s.occurrences == 1 {
-                                    continue;
-                                }
-                                if ui.link(format!("{label} packet {packet}")).clicked() {
-                                    self.pid = Some(s.pid);
-                                    self.select_packet(packet);
-                                }
-                            }
+                        section_detail(ui, s, |packet| {
+                            self.pid = Some(s.pid);
+                            self.select_packet(packet);
                         });
-                        for line in &s.summary {
-                            ui.label(line);
-                        }
-                        ui.separator();
-                        byte_dump(ui, &s.bytes);
                     });
             }
         });
@@ -1240,6 +1145,10 @@ impl eframe::App for Inspector {
                     View::Guide => self.guide(ui, &capture),
                     View::Network => self.networks(ui, &capture),
                     View::Timing => self.timing(ui, &capture),
+                    View::Explorer => self
+                        .explorer
+                        .get_or_insert_with(|| explorer::Explorer::new(&capture))
+                        .show(ui, &capture),
                 }
             });
     }
