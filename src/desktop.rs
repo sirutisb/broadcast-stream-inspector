@@ -52,6 +52,7 @@ struct Inspector {
     packet: usize,
     packet_detail: Option<(usize, String)>,
     section: usize,
+    section_errors_only: bool,
     event: Option<usize>,
     guide_filter: Option<ServiceKey>,
     pes: Vec<PesInfo>,
@@ -253,6 +254,9 @@ impl Inspector {
                                 self.select_pid(capture, component.pid);
                             }
                             ui.label(component.label);
+                            if !component.languages.is_empty() {
+                                ui.label(component.languages.join(", "));
+                            }
                             ui.monospace(format!("0x{:02X}", component.stream_type));
                             if !component.descriptor_tags.is_empty() {
                                 ui.label(format!("Descriptors {:02X?}", component.descriptor_tags));
@@ -270,11 +274,13 @@ impl Inspector {
             .iter()
             .enumerate()
             .filter(|(_, s)| s.pid == pid && s.table_id == table_id && s.extension == extension)
-            .max_by_key(|(_, s)| s.last_packet)
+            .filter(|(_, s)| s.issue.is_none())
+            .max_by_key(|(_, s)| (s.active, s.last_packet))
             .map(|(index, _)| index)
         {
             self.section = index;
         }
+        self.section_errors_only = false;
         self.view = View::Tables;
     }
 
@@ -422,18 +428,45 @@ impl Inspector {
         ui.heading("PSI / SI");
         let signalling = &capture.signalling;
         ui.label(format!(
-            "{} distinct sections · {} CRC failures · {} invalid sections",
+            "{} distinct sections · {} CRC failures · {} malformed sections · {} interrupted · {} same-version changes",
             signalling.sections.len(),
             signalling.crc_errors,
-            signalling.invalid_sections
+            signalling.invalid_sections,
+            signalling.interrupted_sections,
+            signalling.unchanged_version_updates
         ));
+        ui.checkbox(&mut self.section_errors_only, "Show invalid sections only");
+        let errors = self.section_errors_only.then(|| {
+            signalling
+                .sections
+                .iter()
+                .enumerate()
+                .filter_map(|(index, section)| section.issue.map(|_| index))
+                .collect::<Vec<_>>()
+        });
+        let row_count = errors.as_ref().map_or(signalling.sections.len(), Vec::len);
+        if row_count == 0 {
+            ui.label(if self.section_errors_only {
+                "No invalid sections with captured bytes."
+            } else {
+                "No sections captured."
+            });
+            return;
+        }
+        if let Some(errors) = &errors
+            && signalling
+                .sections
+                .get(self.section)
+                .is_none_or(|s| s.issue.is_none())
+        {
+            self.section = errors[0];
+        }
         ui.columns(2, |columns| {
-            ScrollArea::vertical().id_salt("section list").show_rows(
-                &mut columns[0],
-                25.0,
-                signalling.sections.len(),
-                |ui, rows| {
-                    for index in rows {
+            ScrollArea::vertical()
+                .id_salt(("section list", self.section_errors_only))
+                .show_rows(&mut columns[0], 25.0, row_count, |ui, rows| {
+                    for row in rows {
+                        let index = errors.as_ref().map_or(row, |errors| errors[row]);
                         let section = &signalling.sections[index];
                         let version = section
                             .version
@@ -451,32 +484,37 @@ impl Inspector {
                             self.section = index;
                         }
                     }
-                },
-            );
+                });
             if let Some(s) = signalling.sections.get(self.section) {
                 ScrollArea::both()
                     .id_salt("section bytes")
                     .show(&mut columns[1], |ui| {
                         ui.heading(&s.name);
-                        ui.monospace(format!(
-                            "Extension {:?} · section {:?} · version {:?}",
-                            s.extension, s.number, s.version
-                        ));
-                        ui.label(format!(
-                            "{} occurrences · repetition gap {:?} to {:?} packets",
-                            s.occurrences, s.min_gap, s.max_gap
-                        ));
-                        ui.horizontal(|ui| {
-                            if ui
-                                .link(format!("First completed at packet {}", s.first_packet))
-                                .clicked()
-                            {
-                                self.pid = Some(s.pid);
-                                self.select_packet(s.first_packet);
-                            }
-                            if ui.link(format!("Last at {}", s.last_packet)).clicked() {
-                                self.pid = Some(s.pid);
-                                self.select_packet(s.last_packet);
+                        if let (Some(extension), Some(number), Some(last), Some(version)) =
+                            (s.extension, s.number, s.last_number, s.version)
+                        {
+                            let status = if s.current == Some(false) { "next" } else { "current at transmission" };
+                            ui.monospace(format!("Extension 0x{extension:04X} · section {number}/{last} · v{version} · {status}"));
+                        }
+                        if let (Some(min), Some(max)) = (s.min_gap, s.max_gap) {
+                            ui.label(format!("{} occurrences · {min}–{max} packets between starts", s.occurrences));
+                        } else {
+                            ui.label("One occurrence");
+                        }
+                        ui.label(format!("Section starts at file offset {}", s.first_offset));
+                        ui.horizontal_wrapped(|ui| {
+                            for (label, packet) in [
+                                ("Start", s.first_packet),
+                                ("End", s.first_completed),
+                                ("Last repeat", s.last_start),
+                            ] {
+                                if label == "Last repeat" && s.occurrences == 1 {
+                                    continue;
+                                }
+                                if ui.link(format!("{label} packet {packet}")).clicked() {
+                                    self.pid = Some(s.pid);
+                                    self.select_packet(packet);
+                                }
                             }
                         });
                         for line in &s.summary {
@@ -777,6 +815,17 @@ impl Inspector {
                             "PTS {:?} · DTS {:?} (90 kHz ticks)",
                             pes.pts, pes.dts
                         ));
+                        if let Some(missing) = pes.missing_bytes {
+                            columns[1].colored_label(
+                                Color32::LIGHT_RED,
+                                format!("Truncated PES · {missing} declared bytes missing"),
+                            );
+                        } else if pes.interrupted {
+                            columns[1].colored_label(
+                                Color32::LIGHT_RED,
+                                "PES interrupted by a transport error or discontinuity",
+                            );
+                        }
                         columns[1].monospace(hex(&pes.prefix));
                     }
                 }
@@ -817,7 +866,12 @@ impl eframe::App for Inspector {
                 ui.strong(capture.path.file_name().unwrap_or_default().to_string_lossy());
                 ui.label(format!("{} packets · {} PIDs · {}-byte framing",
                     capture.packets.len(), capture.pids.len(), capture.layout.stride));
-                if let Some(rate) = capture.bitrate { ui.label(format!("{:.2} Mbit/s", rate / 1e6)); }
+                if let Some(rate) = capture.bitrate {
+                    ui.label(format!("{:.2} Mbit/s TS", rate / 1e6));
+                    if capture.layout.stride != dvbviewer::TS_SIZE && let Some(file_rate) = capture.capture_bitrate() {
+                        ui.label(format!("{:.2} Mbit/s including framing", file_rate / 1e6));
+                    }
+                }
             });
             ui.separator();
             ui.horizontal_wrapped(|ui| {

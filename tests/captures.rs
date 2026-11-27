@@ -49,6 +49,20 @@ fn capture_fixture_links_a_service_to_its_audio_and_guide() {
     assert!(pat.occurrences > 1);
     assert!(pat.min_gap.is_some());
 
+    let sdt = capture
+        .signalling
+        .sections
+        .iter()
+        .find(|s| s.pid == 0x11 && s.table_id == 0x42)
+        .unwrap();
+    assert_eq!((sdt.first_packet, sdt.first_completed), (15_561, 15_567));
+    let packet = capture.packet_bytes(sdt.first_packet).unwrap();
+    assert_eq!(
+        packet[(sdt.first_offset - capture.packets[sdt.first_packet].offset) as usize],
+        0x42
+    );
+    assert_eq!(service.components[2].languages, ["dut"]);
+
     let mut first_pes = None;
     capture
         .visit_pes(7012, |pes| {
@@ -57,6 +71,20 @@ fn capture_fixture_links_a_service_to_its_audio_and_guide() {
         })
         .unwrap();
     let pes = first_pes.unwrap();
+    let mut pes_count = 0;
+    let mut tail = None;
+    capture
+        .visit_pes(7012, |pes| {
+            pes_count += 1;
+            tail = Some(pes);
+            true
+        })
+        .unwrap();
+    assert_eq!(pes_count, 241);
+    let tail = tail.unwrap();
+    assert_eq!(tail.pts, Some(1_975_268_760));
+    assert!(tail.missing_bytes.is_some());
+
     assert_eq!(pes.packet, 61);
     assert_eq!(pes.stream_id, 0xc0);
     assert_eq!(pes.payload_bytes, 2880);

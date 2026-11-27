@@ -1,6 +1,7 @@
 mod dvb;
 mod framing;
 pub mod model;
+mod sections;
 
 use std::{
     collections::BTreeMap,
@@ -20,6 +21,8 @@ pub use framing::{Layout, TS_SIZE};
 pub trait SignallingParser {
     fn packet(&mut self, number: usize, info: PacketInfo, packet: &[u8; TS_SIZE]);
     fn finish(self: Box<Self>) -> Signalling;
+
+    fn sync_lost(&mut self) {}
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -66,6 +69,7 @@ pub struct Capture {
     pub trailing_bytes: u64,
     pub malformed_packets: u64,
     pub signalling: Signalling,
+    /// MPEG-TS bitrate on 188-byte packets.
     pub bitrate: Option<f64>,
 }
 
@@ -111,6 +115,10 @@ impl Capture {
             let number = packets.len();
             if frame.skipped > 0 {
                 resyncs.push((number, frame.skipped));
+                signalling.sync_lost();
+                for continuity in state.values_mut() {
+                    continuity.clock_segment += 1;
+                }
             }
             let pid = u16::from_be_bytes([raw[1], raw[2]]) & 0x1fff;
             let mut info = PacketInfo {
@@ -133,7 +141,8 @@ impl Capture {
             pid_info.scrambled += u64::from(info.scrambled);
             let continuity = state.entry(pid).or_default();
             let mut pcr = None;
-            info.malformed = raw[3] & 0x30 == 0
+            info.malformed = raw[3] & 0xc0 == 0x40
+                || raw[3] & 0x30 == 0
                 || (info.adaptation && (raw[4] > 183 || (!info.payload && raw[4] != 183)));
             match TsPacket::parse(raw) {
                 Ok(packet) => match packet.adaptation_field() {
@@ -190,7 +199,7 @@ impl Capture {
                 progress(reader.position, len);
             }
         }
-        let bitrate = estimate_bitrate(&pids, reader.layout.stride);
+        let bitrate = estimate_bitrate(&pids);
         let result = Self {
             path: path.to_owned(),
             bytes: len,
@@ -205,6 +214,12 @@ impl Capture {
         };
         progress(len, len);
         Ok(result)
+    }
+
+    /// Estimated rate for the bytes actually written to this capture.
+    pub fn capture_bitrate(&self) -> Option<f64> {
+        self.bitrate
+            .map(|rate| rate * self.layout.stride as f64 / TS_SIZE as f64)
     }
 
     pub fn packet_bytes(&self, packet: usize) -> io::Result<[u8; TS_SIZE]> {
@@ -228,16 +243,27 @@ impl Capture {
         let mut start = None;
         let mut header = [0; 6];
         let mut header_bytes = 0;
+        let mut resyncs = self.resyncs.iter().peekable();
         for &number in &pid_info.packets {
             let info = self.packets[number];
-            if info.transport_error
+            let mut lost_sync = false;
+            while resyncs
+                .next_if(|&&(first_packet, _)| first_packet <= number)
+                .is_some()
+            {
+                lost_sync = true;
+            }
+            if (lost_sync
+                || info.transport_error
                 || info.malformed
                 || info.scrambled
                 || info.continuity_error
-                || info.discontinuity
+                || info.discontinuity)
+                && let Some(first) = start.take()
+                && let Some(bytes) = assembly.flush()
+                && !emit_pes(first, &bytes, true, &mut visit)
             {
-                assembly = PesAssembler::new();
-                start = None;
+                return Ok(());
             }
             if info.duplicate
                 || info.transport_error
@@ -260,7 +286,7 @@ impl Capture {
             };
             if let Some(bytes) = assembly.feed(info.start, payload)
                 && let Some(first) = start
-                && !emit_pes(first, &bytes, &mut visit)
+                && !emit_pes(first, &bytes, false, &mut visit)
             {
                 return Ok(());
             }
@@ -279,7 +305,7 @@ impl Capture {
                         && let Some(bytes) = assembly.flush()
                     {
                         start = None;
-                        if !emit_pes(first, &bytes[..header.len() + declared], &mut visit) {
+                        if !emit_pes(first, &bytes[..header.len() + declared], false, &mut visit) {
                             return Ok(());
                         }
                     }
@@ -289,7 +315,7 @@ impl Capture {
         if let Some(first) = start
             && let Some(bytes) = assembly.flush()
         {
-            emit_pes(first, &bytes, &mut visit);
+            emit_pes(first, &bytes, false, &mut visit);
         }
         Ok(())
     }
@@ -302,17 +328,20 @@ pub struct PesInfo {
     pub pts: Option<u64>,
     pub dts: Option<u64>,
     pub payload_bytes: usize,
+    pub missing_bytes: Option<usize>,
+    pub interrupted: bool,
     pub prefix: Vec<u8>,
 }
 
-fn emit_pes(packet: usize, bytes: &[u8], visit: &mut impl FnMut(PesInfo) -> bool) -> bool {
-    let Ok(pes) = PesPacket::parse(bytes) else {
+fn emit_pes(
+    packet: usize,
+    bytes: &[u8],
+    interrupted: bool,
+    visit: &mut impl FnMut(PesInfo) -> bool,
+) -> bool {
+    let Ok((pes, truncation)) = PesPacket::parse_unit(bytes) else {
         return true;
     };
-    let declared = usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));
-    if declared != 0 && bytes.len() < declared + 6 {
-        return true;
-    }
     let header = pes.header.as_ref();
     visit(PesInfo {
         packet,
@@ -320,6 +349,8 @@ fn emit_pes(packet: usize, bytes: &[u8], visit: &mut impl FnMut(PesInfo) -> bool
         pts: header.and_then(|h| h.pts).map(|t| t.ticks()),
         dts: header.and_then(|h| h.dts).map(|t| t.ticks()),
         payload_bytes: pes.payload.len(),
+        missing_bytes: truncation.map(|t| t.declared - t.available),
+        interrupted,
         prefix: pes.payload.iter().copied().take(64).collect(),
     })
 }
@@ -333,7 +364,7 @@ fn read_packet(source: &mut (impl Read + Seek), offset: u64) -> io::Result<[u8; 
 
 const PCR_WRAP: u64 = (1u64 << 33) * 300;
 
-fn estimate_bitrate(pids: &BTreeMap<u16, PidInfo>, stride: usize) -> Option<f64> {
+fn estimate_bitrate(pids: &BTreeMap<u16, PidInfo>) -> Option<f64> {
     let mut rates = Vec::new();
     for pid in pids.values() {
         let (mut packet_count, mut tick_count) = (0u64, 0u64);
@@ -346,8 +377,9 @@ fn estimate_bitrate(pids: &BTreeMap<u16, PidInfo>, stride: usize) -> Option<f64>
             }
         }
         if tick_count > 0 {
-            rates
-                .push(packet_count as f64 * stride as f64 * 8.0 * 27_000_000.0 / tick_count as f64);
+            rates.push(
+                packet_count as f64 * TS_SIZE as f64 * 8.0 * 27_000_000.0 / tick_count as f64,
+            );
         }
     }
     rates.sort_by(f64::total_cmp);

@@ -488,6 +488,7 @@ dependencies = [
 name = "dvbviewer"
 version = "0.1.0"
 dependencies = [
+ "broadcast-common 14.0.0",
  "dvb-si",
  "eframe",
  "egui_plot",

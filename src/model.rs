@@ -38,6 +38,7 @@ pub struct Component {
     pub stream_type: u8,
     pub label: &'static str,
     pub descriptor_tags: Vec<u8>,
+    pub languages: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -75,12 +76,25 @@ pub struct Section {
     pub extension: Option<u16>,
     pub version: Option<u8>,
     pub number: Option<u8>,
+    pub last_number: Option<u8>,
+    pub current: Option<bool>,
     pub first_packet: usize,
+    pub first_offset: u64,
+    pub first_completed: usize,
+    pub last_start: usize,
+    pub issue: Option<SectionIssue>,
+    pub active: bool,
     pub last_packet: usize,
     pub occurrences: u64,
     pub min_gap: Option<usize>,
     pub max_gap: Option<usize>,
     pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SectionIssue {
+    Crc,
+    Syntax,
 }
 
 #[derive(Debug, Default)]
@@ -92,4 +106,6 @@ pub struct Signalling {
     pub sections: Vec<Section>,
     pub crc_errors: u64,
     pub invalid_sections: u64,
+    pub interrupted_sections: u64,
+    pub unchanged_version_updates: u64,
 }

@@ -69,7 +69,16 @@ fn inspect(path: PathBuf, pid: Option<u16>) -> io::Result<()> {
         capture.pids.len()
     )?;
     if let Some(bitrate) = capture.bitrate {
-        writeln!(output, "PCR estimate {:.3} Mbit/s", bitrate / 1e6)?;
+        writeln!(output, "PCR estimate {:.3} Mbit/s TS", bitrate / 1e6)?;
+        if capture.layout.stride != dvbviewer::TS_SIZE
+            && let Some(file_rate) = capture.capture_bitrate()
+        {
+            writeln!(
+                output,
+                "Capture rate {:.3} Mbit/s including framing",
+                file_rate / 1e6
+            )?;
+        }
     }
     writeln!(
         output,
@@ -90,7 +99,17 @@ fn inspect(path: PathBuf, pid: Option<u16>) -> io::Result<()> {
             writeln!(output, "  PMT PID {pmt}")?;
         }
         for component in &service.components {
-            writeln!(output, "  PID {:4}  {}", component.pid, component.label)?;
+            if component.languages.is_empty() {
+                writeln!(output, "  PID {:4}  {}", component.pid, component.label)?;
+            } else {
+                writeln!(
+                    output,
+                    "  PID {:4}  {} ({})",
+                    component.pid,
+                    component.label,
+                    component.languages.join(", ")
+                )?;
+            }
         }
     }
     if let Some(pid) = pid {
@@ -98,8 +117,10 @@ fn inspect(path: PathBuf, pid: Option<u16>) -> io::Result<()> {
         let mut write_result = Ok(());
         capture.visit_pes(pid, |pes| {
             write_result = writeln!(output,
-                "PID {pid} · PES at packet {} · stream 0x{:02X} · {} payload bytes · PTS {:?} · DTS {:?}",
-                pes.packet, pes.stream_id, pes.payload_bytes, pes.pts, pes.dts);
+                "PID {pid} · PES at packet {} · stream 0x{:02X} · {} payload bytes · PTS {:?} · DTS {:?}{}",
+                pes.packet, pes.stream_id, pes.payload_bytes, pes.pts, pes.dts,
+                pes.missing_bytes.map_or_else(|| if pes.interrupted { " · interrupted".into() } else { String::new() },
+                    |missing| format!(" · truncated ({missing} bytes missing)")));
             count += 1;
             write_result.is_ok() && count < 10
         })?;

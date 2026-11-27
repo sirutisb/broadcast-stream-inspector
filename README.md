@@ -11,7 +11,7 @@ cargo run --release
 cargo run --release -- "/path/to/recording.ts"
 ```
 
-Open or drop a transport-stream file. The **Services** view links PAT and PMT sections to their component PIDs. **Packets & PIDs** shows offsets, header flags, continuity errors and raw bytes. **PSI / SI** shows assembled sections, versions and repetition counts. **Programme guide** and **Networks** provide the DVB listings and advertised delivery parameters. Use **Inspect PES** on a component PID to see packet boundaries, payload bytes and PTS/DTS. The timing view also plots PCR and estimated PID bitrate.
+Open or drop a transport-stream file. The **Services** view links PAT and PMT sections to their component PIDs. **Packets & PIDs** shows offsets, header flags, continuity errors and raw bytes. **PSI / SI** shows assembled sections, exact start and end packets, file offsets, versions, repetition counts and CRC failures. **Programme guide** and **Networks** provide the DVB listings and advertised delivery parameters. Use **Inspect PES** on a component PID to see packet boundaries, payload bytes and PTS/DTS, including the declared shortfall for truncated units. The timing view also plots PCR and estimated PID bitrate.
 
 The headless entry point takes a file and an optional PID in decimal or hexadecimal.
 
